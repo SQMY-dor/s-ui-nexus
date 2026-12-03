@@ -10,7 +10,6 @@ permissions:
   packages: write
 
 env:
-  IMAGE_NAME: ghcr.io/${{ github.repository }}
   CRONET_GO_VERSION: "98d539ce67568fb911654e66a14cf4247ed833ec"
   CRONET_GO_REPO: https://github.com/sagernet/cronet-go.git
 
@@ -62,7 +61,8 @@ jobs:
         run: |
           platform="${{ matrix.platform }}"
           echo "Building $platform on $(uname -m)"
-          echo "PLATFORM_PAIR=${platform//\//-}" >> $GITHUB_ENV
+          echo "PLATFORM_PAIR=${platform//\//-}" >> "$GITHUB_ENV"
+          echo "IMAGE_NAME=ghcr.io/$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_ENV"
 
       - name: Set up Go for cross compilation
         if: matrix.cross
@@ -205,6 +205,9 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
+      - name: Set lowercase image name
+        run: |
+          echo "IMAGE_NAME=ghcr.io/$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_ENV"
       - name: Docker meta
         id: meta
         uses: docker/metadata-action@v6
@@ -219,7 +222,20 @@ jobs:
           DOCKER_METADATA_OUTPUT_JSON: ${{ steps.meta.outputs.json }}
         working-directory: ${{ runner.temp }}/digests
         run: |
-          set -e
-          TAGS_ARGS=$(echo "$DOCKER_METADATA_OUTPUT_JSON" | jq -cr '.tags | map("-t " + .) | join(" ")')
-          DIGEST_REFS=$(for f in *; do echo -n "${IMAGE_NAME}@sha256:$(cat "$f") "; done)
-          docker buildx imagetools create $TAGS_ARGS $DIGEST_REFS
+          set -euo pipefail
+          shopt -s nullglob
+          TAGS_ARGS=()
+          while IFS= read -r tag; do
+            if [[ -n "$tag" ]]; then
+              TAGS_ARGS+=(-t "$tag")
+            fi
+          done < <(jq -r '.tags[]' <<< "$DOCKER_METADATA_OUTPUT_JSON")
+          DIGEST_REFS=()
+          for f in *; do
+            DIGEST_REFS+=("${IMAGE_NAME}@sha256:$(cat "$f")")
+          done
+          if [[ ${#TAGS_ARGS[@]} -eq 0 || ${#DIGEST_REFS[@]} -eq 0 ]]; then
+            echo "Missing tags or digests for manifest creation" >&2
+            exit 1
+          fi
+          docker buildx imagetools create "${TAGS_ARGS[@]}" "${DIGEST_REFS[@]}"

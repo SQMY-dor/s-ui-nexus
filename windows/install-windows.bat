@@ -30,14 +30,17 @@ if not exist "%INSTALL_DIR%\cert" mkdir "%INSTALL_DIR%\cert"
 REM Copy files
 echo Copying files...
 copy "sui.exe" "%INSTALL_DIR%\" >nul
+if exist "libcronet.dll" copy "libcronet.dll" "%INSTALL_DIR%\" >nul
 copy "s-ui-next-windows.xml" "%INSTALL_DIR%\" >nul
 copy "s-ui-next-windows.bat" "%INSTALL_DIR%\" >nul
 
 REM Check if WinSW is available
 set "WINSW_PATH=%INSTALL_DIR%\winsw.exe"
+set "WINSW_BIN=WinSW-x64.exe"
+if /i "%PROCESSOR_ARCHITECTURE%"=="x86" set "WINSW_BIN=WinSW-x86.exe"
 if not exist "%WINSW_PATH%" (
-    echo Downloading WinSW...
-    powershell -Command "& {Invoke-WebRequest -Uri 'https://github.com/winsw/winsw/releases/download/v2.12.0/WinSW-x64.exe' -OutFile '%WINSW_PATH%'}"
+    echo Downloading WinSW (%WINSW_BIN%)...
+    powershell -NoProfile -Command "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -UseBasicParsing -Uri 'https://github.com/winsw/winsw/releases/download/v2.12.0/%WINSW_BIN%' -OutFile '%WINSW_PATH%'"
     if exist "%WINSW_PATH%" (
         echo WinSW downloaded successfully
     ) else (
@@ -113,16 +116,14 @@ echo ========================================
 set /p admin_username="Enter admin username (default: admin): "
 if "%admin_username%"=="" set "admin_username=admin"
 
-set /p admin_password="Enter admin password: "
-if "%admin_password%"=="" (
-    echo Error: Password cannot be empty
+REM Prompt for password and set admin credentials directly via PowerShell ProcessStartInfo so cmd.exe and PowerShell 5.1 never mangle special characters (!, ", \, %, ^, &)
+echo Setting admin credentials...
+powershell -NoProfile -Command "$q = [char]34; function Q($s) { $q + (($s -replace ('(\\*)' + $q), ('$1$1\' + $q)) -replace '(\\+)$', '$1$1') + $q }; $sec = Read-Host 'Enter admin password' -AsSecureString; $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec); try { $pw = [Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr); if ([string]::IsNullOrEmpty($pw)) { Write-Error 'Error: Password cannot be empty'; exit 2 }; $psi = [Diagnostics.ProcessStartInfo]::new((Join-Path $env:INSTALL_DIR 'sui.exe'), ('admin -username ' + (Q $env:admin_username) + ' -password ' + (Q $pw))); $psi.UseShellExecute = $false; $p = [Diagnostics.Process]::Start($psi); $p.WaitForExit(); exit $p.ExitCode } finally { $pw = $null; [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }"
+if errorlevel 1 (
+    echo Error: Failed to configure admin credentials
     pause
     exit /b 1
 )
-
-REM Set admin credentials
-echo Setting admin credentials...
-sui.exe admin -username "%admin_username%" -password "%admin_password%"
 
 REM Start service
 echo Starting S-UI Next service...
@@ -150,11 +151,12 @@ if exist "%START_MENU%" (
     echo Start Menu shortcut created
 )
 
-REM Set permissions
+REM Set restrictive permissions on sensitive directories (DB, logs, TLS keys) using locale-independent SIDs
 echo Setting permissions...
-icacls "%INSTALL_DIR%" /grant "Users:(OI)(CI)RX" /T >nul
-icacls "%INSTALL_DIR%\db" /grant "Users:(OI)(CI)F" /T >nul
-icacls "%INSTALL_DIR%\logs" /grant "Users:(OI)(CI)F" /T >nul
+icacls "%INSTALL_DIR%" /grant "*S-1-5-32-545:(OI)(CI)RX" /T >nul
+icacls "%INSTALL_DIR%\db" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" /T >nul
+icacls "%INSTALL_DIR%\logs" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" /T >nul
+icacls "%INSTALL_DIR%\cert" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" /T >nul
 
 REM Create environment variable
 echo Setting environment variable...

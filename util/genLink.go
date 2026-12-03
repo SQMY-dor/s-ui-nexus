@@ -276,10 +276,13 @@ func proxyUserConfig(userConfig map[string]map[string]interface{}, keys ...strin
 func socksLink(userConfig map[string]interface{}, addrs []map[string]interface{}) []string {
 	username, _ := userConfig["username"].(string)
 	password, _ := userConfig["password"].(string)
-	credentials := url.UserPassword(username, password).String()
+	authPrefix := ""
+	if username != "" || password != "" {
+		authPrefix = url.UserPassword(username, password).String() + "@"
+	}
 	var links []string
 	for _, addr := range addrs {
-		links = append(links, fmt.Sprintf("socks5://%s@%s:%d", credentials, addr["server"].(string), uint(addr["server_port"].(float64))))
+		links = append(links, fmt.Sprintf("socks5://%s%s:%d", authPrefix, addr["server"].(string), uint(addr["server_port"].(float64))))
 	}
 	return links
 }
@@ -287,7 +290,10 @@ func socksLink(userConfig map[string]interface{}, addrs []map[string]interface{}
 func httpLink(userConfig map[string]interface{}, addrs []map[string]interface{}) []string {
 	username, _ := userConfig["username"].(string)
 	password, _ := userConfig["password"].(string)
-	credentials := url.UserPassword(username, password).String()
+	authPrefix := ""
+	if username != "" || password != "" {
+		authPrefix = url.UserPassword(username, password).String() + "@"
+	}
 	var links []string
 	for _, addr := range addrs {
 		protocol := "http"
@@ -297,7 +303,7 @@ func httpLink(userConfig map[string]interface{}, addrs []map[string]interface{})
 				protocol = "https"
 			}
 		}
-		links = append(links, fmt.Sprintf("%s://%s@%s:%d", protocol, credentials, addr["server"].(string), uint(addr["server_port"].(float64))))
+		links = append(links, fmt.Sprintf("%s://%s%s:%d", protocol, authPrefix, addr["server"].(string), uint(addr["server_port"].(float64))))
 	}
 	return links
 }
@@ -536,7 +542,7 @@ func vlessLink(
 			}
 		}
 		port, _ := addr["server_port"].(float64)
-		uri := fmt.Sprintf("vless://%s@%s:%.0f", uuid, addr["server"].(string), port)
+		uri := fmt.Sprintf("vless://%s@%s:%.0f", url.User(uuid).String(), addr["server"].(string), port)
 		uri = addParams(uri, params, addr["remark"].(string))
 		links = append(links, uri)
 	}
@@ -594,7 +600,7 @@ func vmessLink(
 			net = p.Value
 		case "host":
 			host = p.Value
-		case "path":
+		case "path", "serviceName":
 			path = p.Value
 		}
 	}
@@ -683,7 +689,11 @@ func addParams(uri string, params []LinkParam, remark string) string {
 	for _, p := range params {
 		switch p.Key {
 		case "mport", "alpn":
-			q = append(q, fmt.Sprintf("%s=%s", p.Key, p.Value))
+			parts := strings.Split(p.Value, ",")
+			for i, part := range parts {
+				parts[i] = url.QueryEscape(part)
+			}
+			q = append(q, fmt.Sprintf("%s=%s", p.Key, strings.Join(parts, ",")))
 		default:
 			q = append(q, fmt.Sprintf("%s=%s", p.Key, url.QueryEscape(p.Value)))
 		}

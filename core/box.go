@@ -38,6 +38,7 @@ var _ adapter.SimpleLifecycle = (*Box)(nil)
 type Box struct {
 	createdAt       time.Time
 	logFactory      log.Factory
+	clashLogFactory log.Factory
 	logger          log.ContextLogger
 	network         *route.NetworkManager
 	endpoint        *endpoint.Manager
@@ -144,6 +145,19 @@ func NewBox(options Options) (*Box, error) {
 		defaultLogWriter = io.Discard
 	}
 	var logFactory log.Factory
+	var clashLogFactory log.Factory
+	created := false
+	defer func() {
+		if created {
+			return
+		}
+		if clashLogFactory != nil {
+			_ = clashLogFactory.Close()
+		}
+		if logFactory != nil {
+			_ = logFactory.Close()
+		}
+	}()
 	logFactory, err = NewFactory(log.Options{
 		Context:       ctx,
 		Options:       sbCommon.PtrValueOrDefault(options.Log),
@@ -337,7 +351,12 @@ func NewBox(options Options) (*Box, error) {
 	if needClashAPI {
 		clashAPIOptions := sbCommon.PtrValueOrDefault(experimentalOptions.ClashAPI)
 		clashAPIOptions.ModeList = experimental.CalculateClashModeList(options.Options)
-		clashServer, err := experimental.NewClashServer(ctx, logFactory.(log.ObservableFactory), clashAPIOptions)
+		observableLogFactory, ok := logFactory.(log.ObservableFactory)
+		if !ok {
+			observableLogFactory = NewDefaultFactory(ctx, log.Formatter{}, nil, "")
+			clashLogFactory = observableLogFactory
+		}
+		clashServer, err := experimental.NewClashServer(ctx, observableLogFactory, clashAPIOptions)
 		if err != nil {
 			return nil, common.NewError(err, "create clash-server")
 		}
@@ -373,6 +392,7 @@ func NewBox(options Options) (*Box, error) {
 		service.MustRegister[ntp.TimeService](ctx, timeService)
 		internalServices = append(internalServices, adapter.NewLifecycleService(timeService, "ntp service"))
 	}
+	created = true
 	return &Box{
 		network:         networkManager,
 		endpoint:        endpointManager,
@@ -385,6 +405,7 @@ func NewBox(options Options) (*Box, error) {
 		router:          router,
 		createdAt:       createdAt,
 		logFactory:      logFactory,
+		clashLogFactory: clashLogFactory,
 		logger:          logFactory.Logger(),
 		internalService: internalServices,
 		statsTracker:    statsTracker,
@@ -539,15 +560,18 @@ func (s *Box) Close() error {
 			s.logger.Trace("close ", lifecycleService.Name(), " completed (", F.Seconds(time.Since(startTime).Seconds()), "s)")
 		}()
 	}
-	s.logger.Trace("close logger")
-	startTime := time.Now()
-	closeErr := s.logFactory.Close()
-	if closeErr != nil {
-		closeErr = common.NewError(closeErr, "close logger")
-	}
-	err = errors.Join(err, closeErr)
-	s.logger.Trace("close logger completed (", F.Seconds(time.Since(startTime).Seconds()), "s)")
 	s.logger.Info("sing-box closed (live time: ", F.Seconds(time.Since(s.createdAt).Seconds()), "s)")
+	s.logger.Trace("close logger")
+	if s.clashLogFactory != nil {
+		if closeErr := s.clashLogFactory.Close(); closeErr != nil {
+			err = errors.Join(err, common.NewError(closeErr, "close clash logger"))
+		}
+	}
+	if s.logFactory != nil {
+		if closeErr := s.logFactory.Close(); closeErr != nil {
+			err = errors.Join(err, common.NewError(closeErr, "close logger"))
+		}
+	}
 	if s.statsTracker != nil {
 		s.statsTracker.Reset()
 	}

@@ -23,7 +23,11 @@ func MigrateDb() error {
 		return err
 	}
 
-	db, err := gorm.Open(sqlite.Open(path))
+	sep := "?"
+	if strings.Contains(path, "?") {
+		sep = "&"
+	}
+	db, err := gorm.Open(sqlite.Open(path + sep + "_busy_timeout=10000"))
 	if err != nil {
 		return err
 	}

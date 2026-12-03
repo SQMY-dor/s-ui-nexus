@@ -29,12 +29,14 @@ class _ConnectPageState extends State<ConnectPage> {
   bool showAdvanced = false;
   bool obscurePassword = true;
   bool requiresSecondFactor = false;
+  String _editingProfileId = '';
 
   @override
   void initState() {
     super.initState();
     final profile = context.read<AppState>().profile;
     if (profile == null) return;
+    _editingProfileId = profile.id;
     name.text = profile.name;
     url.text = profile.normalizedBaseUrl;
     token.text = profile.token;
@@ -69,6 +71,7 @@ class _ConnectPageState extends State<ConnectPage> {
   }
 
   ConnectionProfile buildProfile() => ConnectionProfile(
+        id: _editingProfileId,
         name: name.text.trim().isEmpty ? context.tr('connect.defaultName') : name.text.trim(),
         baseUrl: url.text.trim(),
         token: token.text.trim(),
@@ -80,10 +83,20 @@ class _ConnectPageState extends State<ConnectPage> {
 
   Future<void> connect() async {
     final state = context.read<AppState>();
+    final candidate = buildProfile();
+    if (candidate.hasValidBaseUrl && Uri.tryParse(candidate.normalizedBaseUrl)?.scheme.toLowerCase() == 'http') {
+      final proceed = await confirm(
+        context,
+        title: 'HTTP',
+        message: '${context.tr('connect.httpsHint')}\n\n${candidate.normalizedBaseUrl}',
+        action: context.tr('connect.connect'),
+      );
+      if (!proceed || !mounted) return;
+    }
     try {
       if (useCredentials) {
         final required = await state.connectWithCredentials(
-          buildProfile(),
+          candidate,
           username.text.trim(),
           password.text,
           code: secondFactor.text,
@@ -92,7 +105,7 @@ class _ConnectPageState extends State<ConnectPage> {
           setState(() => requiresSecondFactor = true);
         }
       } else {
-        await state.connectWithToken(buildProfile());
+        await state.connectWithToken(candidate);
       }
     } catch (_) {
       // AppState exposes the user-facing error below the form.
@@ -118,6 +131,9 @@ class _ConnectPageState extends State<ConnectPage> {
       action: context.tr('common.delete'),
     );
     if (!confirmed || !mounted) return;
+    if (saved.id == _editingProfileId) {
+      _editingProfileId = '';
+    }
     await context.read<AppState>().removeProfile(saved);
   }
 

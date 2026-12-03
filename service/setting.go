@@ -2,6 +2,7 @@ package service
 
 import (
 	"encoding/json"
+	"net"
 	"os"
 	"runtime"
 	"strconv"
@@ -102,11 +103,15 @@ func (s *SettingService) GetAllSetting() (*map[string]string, error) {
 
 	for key, defaultValue := range defaultValueMap {
 		if _, exists := allSetting[key]; !exists {
-			err = s.saveSetting(key, defaultValue)
+			val := defaultValue
+			if key == "secret" {
+				val = common.Random(32)
+			}
+			err = s.saveSetting(key, val)
 			if err != nil {
 				return nil, err
 			}
-			allSetting[key] = defaultValue
+			allSetting[key] = val
 		}
 	}
 
@@ -243,14 +248,27 @@ func (s *SettingService) SetWebPath(webPath string) error {
 }
 
 func (s *SettingService) GetSecret() ([]byte, error) {
-	secret, err := s.getString("secret")
-	if secret == defaultValueMap["secret"] {
-		err := s.saveSetting("secret", secret)
-		if err != nil {
-			logger.Warning("save secret failed:", err)
+	setting, err := s.getSetting("secret")
+	if database.IsNotFound(err) {
+		secret := common.Random(32)
+		if saveErr := s.saveSetting("secret", secret); saveErr != nil {
+			logger.Warning("save secret failed:", saveErr)
+			return []byte(secret), saveErr
 		}
+		return []byte(secret), nil
 	}
-	return []byte(secret), err
+	if err != nil {
+		return nil, err
+	}
+	if setting.Value == "" {
+		secret := common.Random(32)
+		if saveErr := s.saveSetting("secret", secret); saveErr != nil {
+			logger.Warning("save secret failed:", saveErr)
+			return []byte(secret), saveErr
+		}
+		return []byte(secret), nil
+	}
+	return []byte(setting.Value), nil
 }
 
 func (s *SettingService) GetSessionMaxAge() (int, error) {
@@ -382,6 +400,14 @@ func (s *SettingService) GetFinalSubURI(host string) (string, error) {
 	if (*allSetting)["subDomain"] != "" {
 		host = (*allSetting)["subDomain"]
 	}
+	host = strings.TrimSpace(host)
+	if parsedHost, _, splitErr := net.SplitHostPort(host); splitErr == nil && parsedHost != "" {
+		host = parsedHost
+	}
+	trimmedHost := strings.Trim(host, "[]")
+	if ip := net.ParseIP(trimmedHost); ip != nil && strings.Contains(trimmedHost, ":") {
+		host = "[" + trimmedHost + "]"
+	}
 	port := ":" + (*allSetting)["subPort"]
 	if (port == ":80" && protocol == "http") || (port == ":443" && protocol == "https") {
 		port = ""
@@ -417,6 +443,14 @@ func (s *SettingService) SaveConfig(tx *gorm.DB, config json.RawMessage) error {
 	return nil
 }
 
+func isEditableSettingKey(key string) bool {
+	if key == "secret" || key == "config" || key == "version" {
+		return false
+	}
+	_, allowed := defaultValueMap[key]
+	return allowed
+}
+
 func (s *SettingService) Save(tx *gorm.DB, data json.RawMessage) error {
 	var err error
 	var settings map[string]string
@@ -425,6 +459,12 @@ func (s *SettingService) Save(tx *gorm.DB, data json.RawMessage) error {
 		return err
 	}
 	for key, obj := range settings {
+		if key == "version" {
+			continue
+		}
+		if !isEditableSettingKey(key) {
+			return common.NewErrorf("setting key %q is not editable", key)
+		}
 		if key == "oidcClientSecret" && (obj == "" || obj == "********") {
 			continue
 		}
@@ -457,12 +497,17 @@ func (s *SettingService) Save(tx *gorm.DB, data json.RawMessage) error {
 				return err
 			}
 		}
-		err = tx.Model(model.Setting{}).Where("key = ?", key).Update("value", obj).Error
-		if err != nil {
-			return err
+		result := tx.Model(model.Setting{}).Where("key = ?", key).Update("value", obj)
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected == 0 {
+			if err = tx.Create(&model.Setting{Key: key, Value: obj}).Error; err != nil {
+				return err
+			}
 		}
 	}
-	return err
+	return nil
 }
 
 func (s *SettingService) GetSubJsonExt() (string, error) {

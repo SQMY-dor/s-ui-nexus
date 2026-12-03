@@ -35,8 +35,14 @@ func NewConnTracker() *ConnTracker {
 
 func (c *ConnTracker) Reset() {
 	c.access.Lock()
-	defer c.access.Unlock()
+	toClose := make([]*ConnectionInfo, 0, len(c.connections))
 	for _, connInfo := range c.connections {
+		toClose = append(toClose, connInfo)
+	}
+	c.connections = make(map[string]*ConnectionInfo)
+	c.access.Unlock()
+
+	for _, connInfo := range toClose {
 		if connInfo.Conn != nil {
 			_ = connInfo.Conn.Close()
 		}
@@ -44,7 +50,6 @@ func (c *ConnTracker) Reset() {
 			_ = connInfo.PacketConn.Close()
 		}
 	}
-	c.connections = make(map[string]*ConnectionInfo)
 }
 
 func (c *ConnTracker) generateConnectionID() string {
@@ -81,22 +86,24 @@ func (c *ConnTracker) RoutedPacketConnection(ctx context.Context, conn network.P
 
 func (c *ConnTracker) CloseConnByInbound(inbound string) int {
 	c.access.Lock()
-	defer c.access.Unlock()
-
-	closedCount := 0
+	var toClose []*ConnectionInfo
 	for connID, connInfo := range c.connections {
 		if connInfo.Inbound == inbound {
-			if connInfo.Conn != nil {
-				connInfo.Conn.Close()
-			}
-			if connInfo.PacketConn != nil {
-				connInfo.PacketConn.Close()
-			}
+			toClose = append(toClose, connInfo)
 			delete(c.connections, connID)
-			closedCount++
 		}
 	}
-	return closedCount
+	c.access.Unlock()
+
+	for _, connInfo := range toClose {
+		if connInfo.Conn != nil {
+			_ = connInfo.Conn.Close()
+		}
+		if connInfo.PacketConn != nil {
+			_ = connInfo.PacketConn.Close()
+		}
+	}
+	return len(toClose)
 }
 
 func (c *ConnTracker) trackConnection(connID string, connInfo *ConnectionInfo) {

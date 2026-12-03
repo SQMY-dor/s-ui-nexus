@@ -25,7 +25,7 @@ if errorlevel 1 (
 
 echo Building frontend...
 cd frontend
-call npm install
+call npm ci
 if errorlevel 1 (
     echo Error: Failed to install frontend dependencies
     pause
@@ -52,21 +52,13 @@ set CGO_ENABLED=1
 set GOOS=windows
 set GOARCH=amd64
 
-REM Try to build with CGO first
-go build -ldflags "-w -s" -tags "with_quic,with_grpc,with_utls,with_acme,with_gvisor,with_tailscale" -o sui.exe main.go
+go build -ldflags="-w -s -checklinkname=0" -tags "with_quic,with_grpc,with_utls,with_acme,with_gvisor,badlinkname,tfogo_checklinkname0,with_tailscale" -o sui.exe main.go
 if errorlevel 1 (
-    echo Warning: CGO build failed, trying without CGO...
-    set CGO_ENABLED=0
-    go build -ldflags "-w -s" -tags "with_quic,with_grpc,with_utls,with_acme,with_gvisor,with_tailscale" -o sui.exe main.go
-    if errorlevel 1 (
-        echo Error: Failed to build backend
-        pause
-        exit /b 1
-    )
-    echo Built without CGO (some features may be limited)
-) else (
-    echo Built with CGO
+    echo Error: Failed to build backend. Ensure a MinGW-w64 C compiler ^(gcc^) is installed and in PATH because SQLite requires CGO_ENABLED=1.
+    pause
+    exit /b 1
 )
+echo Built with CGO
 
 echo Build completed successfully!
 echo Output: sui.exe

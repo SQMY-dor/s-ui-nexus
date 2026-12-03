@@ -106,7 +106,7 @@ goto menu
 
 :open_panel
 echo Opening S-UI Next panel in browser...
-start http://localhost:2095
+start http://localhost:2095/app/
 echo Panel opened in default browser.
 pause
 goto menu
@@ -212,16 +212,22 @@ echo ========================================
 echo Access URLs
 echo ========================================
 echo.
-echo Local access:
-echo   Panel: http://localhost:2095
-echo   Subscription: http://localhost:2096
+if exist "%INSTALL_DIR%\sui.exe" (
+    cd /d "%INSTALL_DIR%"
+    echo Configured panel URLs:
+    sui.exe uri
+    echo.
+)
+echo Default local access:
+echo   Panel: http://localhost:2095/app/
+echo   Subscription: http://localhost:2096/sub/
 echo.
-echo Network access:
+echo Default network access:
 for /f "tokens=2 delims=:" %%i in ('ipconfig ^| findstr /i "IPv4"') do (
     set "ip=%%i"
     set "ip=!ip: =!"
-    echo   Panel: http://!ip!:2095
-    echo   Subscription: http://!ip!:2096
+    echo   Panel: http://!ip!:2095/app/
+    echo   Subscription: http://!ip!:2096/sub/
 )
 echo.
 pause

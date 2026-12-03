@@ -1,9 +1,12 @@
 package util
 
 import (
+	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"time"
@@ -14,8 +17,64 @@ import (
 
 const maxExternalSubscriptionBytes int64 = 8 << 20
 
+var cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
+
+func isBlockedExternalIP(ip net.IP) bool {
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return true
+	}
+	addr = addr.Unmap()
+	return !addr.IsValid() ||
+		addr.IsLoopback() ||
+		addr.IsPrivate() ||
+		addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() ||
+		addr.IsMulticast() ||
+		addr.IsUnspecified() ||
+		addr.IsInterfaceLocalMulticast() ||
+		cgnatPrefix.Contains(addr)
+}
+
+func safeExternalDialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, err
+	}
+	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	var allowed []net.IP
+	for _, ipAddr := range ips {
+		if isBlockedExternalIP(ipAddr.IP) {
+			return nil, common.NewError("external subscription target resolves to a blocked IP address")
+		}
+		allowed = append(allowed, ipAddr.IP)
+	}
+	if len(allowed) == 0 {
+		return nil, common.NewError("external subscription host resolved to no addresses")
+	}
+	var lastErr error
+	for _, ip := range allowed {
+		conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+		if dialErr == nil {
+			return conn, nil
+		}
+		lastErr = dialErr
+	}
+	return nil, lastErr
+}
+
 var externalSubscriptionClient = &http.Client{
 	Timeout: 20 * time.Second,
+	Transport: &http.Transport{
+		DialContext:         safeExternalDialContext,
+		MaxIdleConns:        16,
+		MaxIdleConnsPerHost: 4,
+		IdleConnTimeout:     30 * time.Second,
+	},
 	CheckRedirect: func(request *http.Request, via []*http.Request) error {
 		if len(via) >= 5 {
 			return common.NewError("too many subscription redirects")
@@ -90,10 +149,7 @@ func GetExternalSub(url string) ([]map[string]interface{}, error) {
 			if ok && len(outboundMap) > 0 {
 				oType, _ := outboundMap["type"].(string)
 				switch oType {
-				case "urltest":
-				case "direct":
-				case "selector":
-				case "block":
+				case "urltest", "direct", "selector", "block":
 					continue
 				default:
 					result = append(result, outboundMap)

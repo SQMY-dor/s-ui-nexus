@@ -47,10 +47,18 @@ func (a *APIHandler) postHandler(c *gin.Context) {
 	switch action {
 	case "login":
 		a.ApiService.Login(c)
+	case "logout":
+		a.ApiService.Logout(c)
 	case "totp-enable":
 		a.ApiService.TOTPEnable(c)
+		if a.apiv2 != nil {
+			a.apiv2.ReloadTokens()
+		}
 	case "totp-disable":
 		a.ApiService.TOTPDisable(c)
+		if a.apiv2 != nil {
+			a.apiv2.ReloadTokens()
+		}
 	case "passkey-register-finish":
 		a.ApiService.PasskeyRegistrationFinish(c)
 	case "passkey-login-finish":
@@ -61,7 +69,9 @@ func (a *APIHandler) postHandler(c *gin.Context) {
 		a.ApiService.PasskeyRename(c)
 	case "changePass":
 		a.ApiService.ChangePass(c)
-		a.apiv2.ReloadTokens()
+		if a.apiv2 != nil {
+			a.apiv2.ReloadTokens()
+		}
 	case "save":
 		// The web UI always fans client/inbound changes out to cluster nodes.
 		a.ApiService.Save(c, loginUser, true)
@@ -75,6 +85,8 @@ func (a *APIHandler) postHandler(c *gin.Context) {
 		a.ApiService.CopyWireGuardSecret(c)
 	case "wireguardExport":
 		a.ApiService.ExportWireGuard(c)
+	case "keypairs":
+		a.ApiService.GetKeypairs(c)
 	case "restartApp":
 		a.ApiService.RestartApp(c)
 	case "restartSb":
@@ -85,12 +97,19 @@ func (a *APIHandler) postHandler(c *gin.Context) {
 		a.ApiService.SubConvert(c)
 	case "importdb":
 		a.ApiService.ImportDb(c)
+		if a.apiv2 != nil {
+			a.apiv2.ReloadTokens()
+		}
 	case "addToken":
 		a.ApiService.AddToken(c)
-		a.apiv2.ReloadTokens()
+		if a.apiv2 != nil {
+			a.apiv2.ReloadTokens()
+		}
 	case "deleteToken":
 		a.ApiService.DeleteToken(c)
-		a.apiv2.ReloadTokens()
+		if a.apiv2 != nil {
+			a.apiv2.ReloadTokens()
+		}
 	default:
 		jsonMsg(c, "failed", common.NewError("unknown action: ", action))
 	}

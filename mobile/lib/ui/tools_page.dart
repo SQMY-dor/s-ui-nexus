@@ -19,7 +19,28 @@ class ToolsPage extends StatefulWidget {
 }
 
 class _ToolsPageState extends State<ToolsPage> {
+  static const _exportDirPrefix = 'sui-export-';
   bool busy = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _cleanupStaleExports();
+  }
+
+  Future<void> _cleanupStaleExports() async {
+    try {
+      final directory = await getTemporaryDirectory();
+      await for (final entity in directory.list()) {
+        final name = entity.path.split(Platform.pathSeparator).last;
+        if (name.startsWith(_exportDirPrefix)) {
+          try {
+            await entity.delete(recursive: true);
+          } catch (_) {}
+        }
+      }
+    } catch (_) {}
+  }
 
   Future<void> run(Future<void> Function() action) async {
     setState(() => busy = true);
@@ -35,9 +56,31 @@ class _ToolsPageState extends State<ToolsPage> {
   Future<void> download(String path, String filename, {Map<String, dynamic>? query}) async {
     final bytes = await context.read<AppState>().api!.download(path, query: query);
     final directory = await getTemporaryDirectory();
-    final file = File('${directory.path}/$filename');
-    await file.writeAsBytes(bytes, flush: true);
-    await SharePlus.instance.share(ShareParams(files: [XFile(file.path)], subject: filename));
+    final exportDir = await Directory('${directory.path}/$_exportDirPrefix${DateTime.now().microsecondsSinceEpoch}').create(recursive: true);
+    final file = File('${exportDir.path}/$filename');
+    try {
+      await file.writeAsBytes(bytes, flush: true);
+      Rect? shareOrigin;
+      if (mounted) {
+        final box = context.findRenderObject() as RenderBox?;
+        if (box != null && box.hasSize) {
+          shareOrigin = box.localToGlobal(Offset.zero) & box.size;
+        }
+      }
+      await SharePlus.instance.share(
+        ShareParams(
+          files: [XFile(file.path)],
+          subject: filename,
+          sharePositionOrigin: shareOrigin,
+        ),
+      );
+    } finally {
+      try {
+        if (await exportDir.exists()) {
+          await exportDir.delete(recursive: true);
+        }
+      } catch (_) {}
+    }
   }
 
   Future<void> backupDatabase() async {
@@ -104,7 +147,19 @@ class _ToolsPageState extends State<ToolsPage> {
                 if (!mounted) return;
                 if (dialogContext.mounted) {
                   Navigator.pop(dialogContext);
-                  await showDialog<void>(context: context, builder: (resultContext) => AlertDialog(title: Text('${context.t('common.result')} · $title'), content: SizedBox(width: 620, child: SelectableText(prettyJson(result), style: const TextStyle(fontFamily: 'monospace'))), actions: [FilledButton(onPressed: () => Navigator.pop(resultContext), child: Text(context.t('common.close')))]));
+                  await showDialog<void>(
+                    context: context,
+                    builder: (resultContext) => AlertDialog(
+                      title: Text('${resultContext.t('common.result')} · $title'),
+                      content: SizedBox(
+                        width: 620,
+                        child: SingleChildScrollView(
+                          child: SelectableText(prettyJson(result), style: const TextStyle(fontFamily: 'monospace')),
+                        ),
+                      ),
+                      actions: [FilledButton(onPressed: () => Navigator.pop(resultContext), child: Text(resultContext.t('common.close')))],
+                    ),
+                  );
                 }
               } catch (exception) {
                 if (dialogContext.mounted) showMessage(dialogContext, exception.toString(), error: true);
@@ -139,7 +194,20 @@ class _ToolsPageState extends State<ToolsPage> {
                   if (!mounted) return;
                   if (dialogContext.mounted) {
                     Navigator.pop(dialogContext);
-                    await showDialog<void>(context: this.context, builder: (resultContext) => AlertDialog(title: Text(context.t('tools.keypair')), content: SizedBox(width: 620, child: SelectableText((result as List).join('\n'), style: const TextStyle(fontFamily: 'monospace'))), actions: [FilledButton(onPressed: () => Navigator.pop(resultContext), child: Text(context.t('common.close')))]));
+                    final text = result is List ? result.map((item) => item.toString()).join('\n') : prettyJson(result);
+                    await showDialog<void>(
+                      context: this.context,
+                      builder: (resultContext) => AlertDialog(
+                        title: Text(resultContext.t('tools.keypair')),
+                        content: SizedBox(
+                          width: 620,
+                          child: SingleChildScrollView(
+                            child: SelectableText(text, style: const TextStyle(fontFamily: 'monospace')),
+                          ),
+                        ),
+                        actions: [FilledButton(onPressed: () => Navigator.pop(resultContext), child: Text(resultContext.t('common.close')))],
+                      ),
+                    );
                   }
                 } catch (exception) {
                   if (dialogContext.mounted) showMessage(dialogContext, exception.toString(), error: true);
@@ -168,7 +236,15 @@ class _ToolsPageState extends State<ToolsPage> {
               [
                 ListTile(leading: const Icon(Icons.link), title: Text(state.profile?.name ?? 'S-UI Next'), subtitle: Text(state.profile?.normalizedBaseUrl ?? '')),
                 ListTile(leading: const Icon(Icons.translate), title: Text(context.t('common.language')), trailing: SizedBox(width: 160, child: AnchoredSelect<String>(value: state.localeCode, compact: true, options: [for (final language in AppLocalizations.languages) SelectOption(language.code, language.label)], onChanged: state.setLocale))),
-                ListTile(leading: const Icon(Icons.http), title: Text(context.t('tools.customHeaders')), subtitle: Text(state.profile?.activeHeaders.keys.join('\n') ?? context.t('tools.noHeaders'))),
+                ListTile(
+                  leading: const Icon(Icons.http),
+                  title: Text(context.t('tools.customHeaders')),
+                  subtitle: Text(
+                    state.profile?.activeHeaders.isNotEmpty == true
+                        ? state.profile!.activeHeaders.keys.join('\n')
+                        : context.t('tools.noHeaders'),
+                  ),
+                ),
                 ListTile(leading: const Icon(Icons.edit_outlined), title: Text(context.t('tools.reconfigure')), subtitle: Text(context.t('tools.reconfigureHint')), onTap: state.reconfigure),
               ],
             ),
@@ -183,16 +259,16 @@ class _ToolsPageState extends State<ToolsPage> {
             _group(
               context.t('tools.conversionKeys'),
               [
-                ListTile(leading: const Icon(Icons.swap_horiz), title: Text(context.t('tools.linkConvert')), onTap: () => textTool(title: context.t('tools.linkConvertTitle'), hint: context.t('tools.shareLink'), endpoint: 'tools/link-convert', field: 'link')),
-                ListTile(leading: const Icon(Icons.playlist_add), title: Text(context.t('tools.subConvert')), onTap: () => textTool(title: context.t('tools.subConvertTitle'), hint: context.t('tools.subscriptionUrl'), endpoint: 'tools/sub-convert', field: 'link')),
+                ListTile(leading: const Icon(Icons.swap_horiz), title: Text(context.t('tools.linkConvert')), onTap: () => textTool(title: context.tr('tools.linkConvertTitle'), hint: context.tr('tools.shareLink'), endpoint: 'tools/link-convert', field: 'link')),
+                ListTile(leading: const Icon(Icons.playlist_add), title: Text(context.t('tools.subConvert')), onTap: () => textTool(title: context.tr('tools.subConvertTitle'), hint: context.tr('tools.subscriptionUrl'), endpoint: 'tools/sub-convert', field: 'link')),
                 ListTile(leading: const Icon(Icons.key_outlined), title: Text(context.t('tools.keypair')), onTap: keypair),
               ],
             ),
             _group(
               context.t('tools.serviceActions'),
               [
-                ListTile(leading: const Icon(Icons.restart_alt), title: Text(context.t('tools.restartCore')), onTap: () => run(() => restart('restart-core', context.t('tools.restartCore')))),
-                ListTile(leading: const Icon(Icons.power_settings_new), title: Text(context.t('tools.restartPanel')), onTap: () => run(() => restart('restart-panel', context.t('tools.restartPanel')))),
+                ListTile(leading: const Icon(Icons.restart_alt), title: Text(context.t('tools.restartCore')), onTap: () => run(() => restart('restart-core', context.tr('tools.restartCore')))),
+                ListTile(leading: const Icon(Icons.power_settings_new), title: Text(context.t('tools.restartPanel')), onTap: () => run(() => restart('restart-panel', context.tr('tools.restartPanel')))),
               ],
             ),
           ],

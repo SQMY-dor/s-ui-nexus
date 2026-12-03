@@ -40,7 +40,9 @@ func (a *APP) Init() error {
 	}
 
 	// Init Setting
-	a.SettingService.GetAllSetting()
+	if _, err = a.SettingService.GetAllSetting(); err != nil {
+		return err
+	}
 
 	a.core = core.NewCore()
 
@@ -75,11 +77,14 @@ func (a *APP) Start() error {
 
 	err = a.webServer.Start()
 	if err != nil {
+		a.cronJob.Stop()
 		return err
 	}
 
 	err = a.subServer.Start()
 	if err != nil {
+		_ = a.webServer.Stop()
+		a.cronJob.Stop()
 		return err
 	}
 
@@ -127,7 +132,9 @@ func (a *APP) initLog() {
 
 func (a *APP) RestartApp() {
 	a.Stop()
-	a.Start()
+	if err := a.Start(); err != nil {
+		logger.Error("restart app failed: ", err)
+	}
 }
 
 func (a *APP) GetCore() *core.Core {

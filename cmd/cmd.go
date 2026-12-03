@@ -19,21 +19,25 @@ func ParseCmd() {
 
 	var username string
 	var password string
+	var adminShow bool
+	var adminReset bool
+	var resetMFA bool
 	var port int
 	var path string
 	var subPort int
 	var subPath string
-	var reset bool
-	var show bool
-	settingCmd.BoolVar(&reset, "reset", false, "reset all settings")
-	settingCmd.BoolVar(&show, "show", false, "show current settings")
+	var settingReset bool
+	var settingShow bool
+	settingCmd.BoolVar(&settingReset, "reset", false, "reset all settings")
+	settingCmd.BoolVar(&settingShow, "show", false, "show current settings")
 	settingCmd.IntVar(&port, "port", 0, "set panel port")
 	settingCmd.StringVar(&path, "path", "", "set panel path")
 	settingCmd.IntVar(&subPort, "subPort", 0, "set sub port")
 	settingCmd.StringVar(&subPath, "subPath", "", "set sub path")
 
-	adminCmd.BoolVar(&show, "show", false, "show first admin credentials")
-	adminCmd.BoolVar(&reset, "reset", false, "reset first admin credentials")
+	adminCmd.BoolVar(&adminShow, "show", false, "show first admin credentials")
+	adminCmd.BoolVar(&adminReset, "reset", false, "reset first admin credentials")
+	adminCmd.BoolVar(&resetMFA, "reset-mfa", false, "clear TOTP and passkey MFA for the first admin")
 	adminCmd.StringVar(&username, "username", "", "set login username")
 	adminCmd.StringVar(&password, "password", "", "set login password")
 
@@ -75,12 +79,17 @@ func ParseCmd() {
 			return
 		}
 		switch {
-		case show:
+		case adminShow:
 			showAdmin()
-		case reset:
-			resetAdmin()
+		case adminReset:
+			resetAdmin(resetMFA)
 		default:
-			updateAdmin(username, password)
+			if username != "" || password != "" {
+				updateAdmin(username, password)
+			}
+			if resetMFA {
+				resetAdminMFA()
+			}
 			showAdmin()
 		}
 
@@ -100,9 +109,9 @@ func ParseCmd() {
 			return
 		}
 		switch {
-		case show:
+		case settingShow:
 			showSetting()
-		case reset:
+		case settingReset:
 			resetSetting()
 		default:
 			updateSetting(port, path, subPort, subPath)

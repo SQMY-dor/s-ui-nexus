@@ -29,6 +29,7 @@ class _DashboardPageState extends State<DashboardPage> with WidgetsBindingObserv
   bool refreshing = false;
   bool restarting = false;
   bool foreground = true;
+  bool _resetRateBaseline = false;
   String? error;
   String? logsError;
 
@@ -51,10 +52,13 @@ class _DashboardPageState extends State<DashboardPage> with WidgetsBindingObserv
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    foreground = state == AppLifecycleState.resumed;
+    if (state == AppLifecycleState.inactive) return;
+    final resumed = state == AppLifecycleState.resumed;
+    if (resumed == foreground) return;
+    foreground = resumed;
     timer?.cancel();
     if (foreground) {
-      samples.clear();
+      _resetRateBaseline = true;
       lastDetails = null;
       refresh();
     }
@@ -74,7 +78,9 @@ class _DashboardPageState extends State<DashboardPage> with WidgetsBindingObserv
       final now = DateTime.now();
       setState(() {
         status = {...status, ...next};
-        samples.add(DashboardSample.fromStatus(next, now, samples.lastOrNull));
+        final previous = _resetRateBaseline ? null : samples.lastOrNull;
+        _resetRateBaseline = false;
+        samples.add(DashboardSample.fromStatus(next, now, previous));
         if (samples.length > 60) samples.removeAt(0);
         updatedAt = now;
         error = null;

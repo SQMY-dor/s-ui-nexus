@@ -67,7 +67,12 @@ func (s *SubService) getClientInfo(c *model.Client) string {
 		result = append(result, fmt.Sprintf("%s%s", s.formatTraffic(vol), "📊"))
 	}
 	if options.Expire && c.Expiry > 0 {
-		result = append(result, fmt.Sprintf("%d%s⏳", (c.Expiry-now)/86400, "Days"))
+		remaining := c.Expiry - now
+		days := int64(0)
+		if remaining > 0 {
+			days = (remaining + 86399) / 86400
+		}
+		result = append(result, fmt.Sprintf("%d%s⏳", days, "Days"))
 	}
 	if len(result) > 0 {
 		return " " + strings.Join(result, " ")

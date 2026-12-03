@@ -85,6 +85,9 @@ func requestIsHTTPS(c *gin.Context) bool {
 	if c.Request.TLS != nil {
 		return true
 	}
+	if !isTrustedProxyPeer(c) {
+		return false
+	}
 	proto := strings.ToLower(strings.TrimSpace(strings.Split(c.GetHeader("X-Forwarded-Proto"), ",")[0]))
 	if proto == "https" {
 		return true

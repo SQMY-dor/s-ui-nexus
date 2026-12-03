@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/felixbennettio/s-ui-next/logger"
+	"github.com/felixbennettio/s-ui-next/service"
 	"github.com/felixbennettio/s-ui-next/util/common"
 
 	"github.com/gin-gonic/gin"
@@ -74,6 +75,7 @@ func (a *APIv2Handler) postHandler(c *gin.Context) {
 		a.ApiService.SubConvert(c)
 	case "importdb":
 		a.ApiService.ImportDb(c)
+		a.ReloadTokens()
 	default:
 		jsonMsg(c, "failed", common.NewError("unknown action: ", action))
 	}
@@ -138,7 +140,7 @@ func (a *APIv2Handler) findUsernameByToken(token string) string {
 		if t.Expiry > 0 && t.Expiry < now {
 			continue
 		}
-		if t.Token == token {
+		if service.VerifyAPIToken(t.Token, token) {
 			return t.Username
 		}
 	}
@@ -157,16 +159,16 @@ func (a *APIv2Handler) checkToken(c *gin.Context) {
 
 func (a *APIv2Handler) ReloadTokens() {
 	tokens, err := a.ApiService.LoadTokens()
-	if err == nil {
-		var newTokens []TokenInMemory
-		err = json.Unmarshal(tokens, &newTokens)
-		if err != nil {
-			logger.Error("unable to load tokens: ", err)
-		}
-		a.tokensM.Lock()
-		a.tokens = newTokens
-		a.tokensM.Unlock()
-	} else {
+	if err != nil {
 		logger.Error("unable to load tokens: ", err)
+		return
 	}
+	var newTokens []TokenInMemory
+	if err = json.Unmarshal(tokens, &newTokens); err != nil {
+		logger.Error("unable to decode tokens: ", err)
+		return
+	}
+	a.tokensM.Lock()
+	a.tokens = newTokens
+	a.tokensM.Unlock()
 }

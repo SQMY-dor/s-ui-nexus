@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -16,6 +17,7 @@ import (
 	"github.com/coreos/go-oidc/v3/oidc"
 	"github.com/felixbennettio/s-ui-next/database"
 	"github.com/felixbennettio/s-ui-next/database/model"
+	"github.com/felixbennettio/s-ui-next/logger"
 	"github.com/felixbennettio/s-ui-next/util/common"
 	"github.com/go-webauthn/webauthn/protocol"
 	"github.com/go-webauthn/webauthn/webauthn"
@@ -58,7 +60,8 @@ const (
 )
 
 type OIDCStart struct {
-	URL string `json:"url"`
+	URL   string `json:"url"`
+	State string `json:"-"`
 }
 
 func splitSetting(value string) []string {
@@ -182,7 +185,49 @@ func (s *AuthService) BeginOIDC(ctx context.Context) (*OIDCStart, error) {
 		return nil, err
 	}
 	url := config.AuthCodeURL(state, oidc.Nonce(nonce), oauth2.S256ChallengeOption(verifier))
-	return &OIDCStart{URL: url}, nil
+	return &OIDCStart{URL: url, State: state}, nil
+}
+
+func emailClaimVerified(claims map[string]interface{}) bool {
+	verified, ok := claims["email_verified"].(bool)
+	return ok && verified
+}
+
+func resolveOIDCIdentity(claims map[string]interface{}, claimName string) (string, error) {
+	claimName = strings.TrimSpace(claimName)
+	if claimName == "" {
+		claimName = "preferred_username"
+	}
+	var identity string
+	if strings.EqualFold(claimName, "email") {
+		if !emailClaimVerified(claims) {
+			return "", common.NewError("OIDC email claim is not verified")
+		}
+		identity = strings.TrimSpace(toString(claims["email"]))
+	} else {
+		identity = strings.TrimSpace(toString(claims[claimName]))
+		if identity == "" && emailClaimVerified(claims) {
+			identity = strings.TrimSpace(toString(claims["email"]))
+		}
+	}
+	if identity == "" {
+		identity = strings.TrimSpace(toString(claims["sub"]))
+	}
+	if identity == "" {
+		return "", common.NewError("OIDC identity claim is empty")
+	}
+	return identity, nil
+}
+
+func oidcIdentityAllowed(identity, allowedSetting string) error {
+	allowed := splitSetting(strings.ToLower(allowedSetting))
+	if len(allowed) == 0 {
+		return common.NewError("OIDC allowed users must be configured")
+	}
+	if !containsString(allowed, strings.ToLower(strings.TrimSpace(identity))) {
+		return common.NewError("OIDC identity is not allowed")
+	}
+	return nil
 }
 
 func (s *AuthService) FinishOIDC(ctx context.Context, state, code string) (string, error) {
@@ -217,28 +262,18 @@ func (s *AuthService) FinishOIDC(ctx context.Context, state, code string) (strin
 		return "", err
 	}
 	claimName, _ := s.GetAuthSetting("oidcUsernameClaim")
-	if claimName == "" {
-		claimName = "preferred_username"
+	identity, err := resolveOIDCIdentity(claims, claimName)
+	if err != nil {
+		return "", err
 	}
-	identity := strings.TrimSpace(toString(claims[claimName]))
-	if identity == "" {
-		identity = strings.TrimSpace(toString(claims["email"]))
-	}
-	if identity == "" {
-		identity = strings.TrimSpace(toString(claims["sub"]))
-	}
-	if identity == "" {
-		return "", common.NewError("OIDC identity claim is empty")
+	allowedSetting, _ := s.GetAuthSetting("oidcAllowedUsers")
+	if err := oidcIdentityAllowed(identity, allowedSetting); err != nil {
+		return "", err
 	}
 	var user model.User
 	db := database.GetDB()
 	if err := db.Where("username = ?", identity).First(&user).Error; err == nil {
 		return user.Username, nil
-	}
-	allowedSetting, _ := s.GetAuthSetting("oidcAllowedUsers")
-	allowed := splitSetting(strings.ToLower(allowedSetting))
-	if !containsString(allowed, strings.ToLower(identity)) {
-		return "", common.NewError("OIDC identity is not allowed")
 	}
 	if err := db.First(&user).Error; err != nil {
 		return "", err
@@ -274,12 +309,18 @@ func (s *AuthService) webAuthn(request *http.Request) (*webauthn.WebAuthn, error
 	rpID, _ := s.GetAuthSetting("passkeyRpId")
 	originsRaw, _ := s.GetAuthSetting("passkeyOrigins")
 	origins := splitSetting(originsRaw)
-	detectedOrigin := detectRequestOrigin(request)
-	if strings.TrimSpace(rpID) == "" {
-		rpID = detectRequestRPID(request, detectedOrigin)
-	}
+	detectedOrigin := s.trustedRequestOrigin(request)
 	if len(origins) == 0 && detectedOrigin != "" {
 		origins = []string{detectedOrigin}
+	}
+	if strings.TrimSpace(rpID) == "" {
+		originForRP := detectedOrigin
+		if originForRP == "" && len(origins) > 0 {
+			originForRP = origins[0]
+		}
+		if parsed, err := url.Parse(originForRP); err == nil && parsed.Hostname() != "" {
+			rpID = parsed.Hostname()
+		}
 	}
 	if rpID == "" || len(origins) == 0 {
 		return nil, common.NewError("passkey RP ID and origins are required; leave them blank only when the panel is accessed through a valid browser origin")
@@ -288,6 +329,87 @@ func (s *AuthService) webAuthn(request *http.Request) (*webauthn.WebAuthn, error
 		RPDisplayName: "S-UI Next", RPID: rpID, RPOrigins: origins,
 		AuthenticatorSelection: protocol.AuthenticatorSelection{ResidentKey: protocol.ResidentKeyRequirementPreferred, UserVerification: protocol.VerificationRequired},
 	})
+}
+
+func isLoopbackRemoteAddr(remoteAddr string) bool {
+	raw := strings.TrimSpace(remoteAddr)
+	if raw == "" {
+		return false
+	}
+	if host, _, err := net.SplitHostPort(raw); err == nil {
+		raw = host
+	}
+	raw = strings.Trim(raw, "[]")
+	ip := net.ParseIP(raw)
+	return ip != nil && ip.IsLoopback()
+}
+
+// trustedRequestOrigin derives the authoritative WebAuthn origin without
+// trusting caller-supplied Origin headers or unverified proxy headers.
+func (s *AuthService) trustedRequestOrigin(request *http.Request) string {
+	if webURI, err := s.GetAuthSetting("webURI"); err == nil {
+		if origin := normalizeOrigin(webURI); origin != "" {
+			return origin
+		}
+	}
+	if webDomain, err := s.GetWebDomain(); err == nil {
+		domain := strings.TrimSpace(webDomain)
+		if domain != "" {
+			if origin := normalizeOrigin(domain); origin != "" {
+				return origin
+			}
+			host := hostnameOnly(domain)
+			if host != "" {
+				behindProxy := s.WebBehindProxy()
+				certFile, _ := s.GetCertFile()
+				keyFile, _ := s.GetKeyFile()
+				isHTTPS := behindProxy || (certFile != "" && keyFile != "") || (request != nil && request.TLS != nil)
+				proto := "http"
+				if isHTTPS {
+					proto = "https"
+				}
+				hostPort := host
+				if strings.Contains(hostPort, ":") && !strings.HasPrefix(hostPort, "[") {
+					hostPort = "[" + hostPort + "]"
+				}
+				if !behindProxy {
+					if port, err := s.GetPort(); err == nil && port > 0 {
+						if !((proto == "http" && port == 80) || (proto == "https" && port == 443)) {
+							hostPort = hostPort + ":" + strconv.Itoa(port)
+						}
+					}
+				}
+				if origin := normalizeOrigin(proto + "://" + hostPort); origin != "" {
+					return origin
+				}
+			}
+		}
+	}
+	if request == nil {
+		return ""
+	}
+	host := ""
+	proto := ""
+	if s.WebBehindProxy() && isLoopbackRemoteAddr(request.RemoteAddr) {
+		host, proto = forwardedHostProto(request.Header.Get("Forwarded"))
+		if host == "" {
+			host = firstHeaderValue(request.Header.Get("X-Forwarded-Host"))
+		}
+		if proto == "" {
+			proto = firstHeaderValue(request.Header.Get("X-Forwarded-Proto"))
+		}
+	}
+	if host == "" {
+		host = request.Host
+	}
+	if proto == "" {
+		if request.TLS != nil {
+			proto = "https"
+		} else {
+			proto = "http"
+		}
+	}
+	return normalizeOrigin(proto + "://" + host)
 }
 
 func detectRequestOrigin(request *http.Request) string {
@@ -397,9 +519,11 @@ func (s *AuthService) loadWebUser(username string) (*authWebUser, error) {
 	credentials := make([]webauthn.Credential, 0, len(rows))
 	for _, row := range rows {
 		var credential webauthn.Credential
-		if json.Unmarshal(row.Credential, &credential) == nil {
-			credentials = append(credentials, credential)
+		if err := json.Unmarshal(row.Credential, &credential); err != nil {
+			logger.Warning("failed to decode passkey credential ", row.Id, ": ", err)
+			continue
 		}
+		credentials = append(credentials, credential)
 	}
 	return &authWebUser{User: user, Credentials: credentials}, nil
 }
@@ -484,11 +608,8 @@ func (s *AuthService) BeginPasskeyLogin(username string, request *http.Request) 
 		return nil, "", err
 	}
 	user, err := s.loadWebUser(username)
-	if err != nil {
-		return nil, "", err
-	}
-	if len(user.Credentials) == 0 {
-		return nil, "", common.NewError("no passkey registered for this user")
+	if err != nil || len(user.Credentials) == 0 {
+		return nil, "", common.NewError("unable to start passkey login")
 	}
 	assertion, data, err := w.BeginLogin(user)
 	if err != nil {
@@ -515,7 +636,10 @@ func (s *AuthService) FinishPasskeyLogin(sessionID string, request *http.Request
 	if err != nil {
 		return "", err
 	}
-	encoded, _ := json.Marshal(credential)
+	encoded, err := json.Marshal(credential)
+	if err != nil {
+		return "", err
+	}
 	var rows []model.PasskeyCredential
 	if err := database.GetDB().Where("user_id = ?", user.User.Id).Find(&rows).Error; err != nil {
 		return "", err

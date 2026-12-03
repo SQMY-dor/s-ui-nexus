@@ -16,11 +16,14 @@ type CheckOutboundResult struct {
 }
 
 func CheckOutbound(ctx context.Context, tag string, link string) (result CheckOutboundResult) {
-	if outbound_manager == nil {
+	managerMu.RLock()
+	om := outbound_manager
+	managerMu.RUnlock()
+	if om == nil {
 		result.Error = "core not running"
 		return result
 	}
-	ob, ok := outbound_manager.Outbound(tag)
+	ob, ok := om.Outbound(tag)
 	if !ok {
 		result.Error = "outbound not found"
 		return result

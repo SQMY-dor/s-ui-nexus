@@ -43,7 +43,10 @@ const (
 
 // acmeIssuing 保证同一时刻只有一个证书申请在跑,避免前端重复点击导致并发申请、
 // 撞 Let's Encrypt 限速。
-var acmeIssuing sync.Mutex
+var (
+	acmeIssuing sync.Mutex
+	vhostSyncMu sync.Mutex
+)
 
 // AcmeService 是无状态工具,不嵌入 SettingService(避免与 ApiService 已嵌入的
 // SettingService 产生方法集二义性)。所有入参由调用方传入,不直接读写数据库。
@@ -651,6 +654,60 @@ func normalizeProxyPath(p string) string {
 	return p
 }
 
+func validNginxToken(value string) bool {
+	if value == "" {
+		return false
+	}
+	for i := 0; i < len(value); i++ {
+		ch := value[i]
+		if ch <= 0x20 || ch == 0x7f || ch == ';' || ch == '{' || ch == '}' || ch == '#' || ch == '\'' || ch == '"' || ch == '\\' {
+			return false
+		}
+	}
+	return true
+}
+
+func validNginxPath(p string) bool {
+	normalized := normalizeProxyPath(p)
+	return validNginxToken(normalized) && !strings.Contains(normalized, "..")
+}
+
+func validNginxListen(listen string) bool {
+	host := strings.TrimSpace(listen)
+	if host == "" || host == "0.0.0.0" || host == "::" || host == "[::]" {
+		return true
+	}
+	if strings.HasPrefix(host, "[") || strings.HasSuffix(host, "]") {
+		if !strings.HasPrefix(host, "[") || !strings.HasSuffix(host, "]") || len(host) <= 2 {
+			return false
+		}
+		inner := host[1 : len(host)-1]
+		if strings.ContainsAny(inner, "[]") {
+			return false
+		}
+		ip := net.ParseIP(inner)
+		return ip != nil && ip.To4() == nil
+	}
+	return net.ParseIP(host) != nil
+}
+
+func validNginxFilePath(p string) bool {
+	value := strings.TrimSpace(p)
+	if value == "" {
+		return false
+	}
+	for i := 0; i < len(value); i++ {
+		ch := value[i]
+		if ch <= 0x20 || ch == 0x7f || ch == ';' || ch == '{' || ch == '}' || ch == '#' || ch == '\'' || ch == '"' {
+			return false
+		}
+		if ch == '\\' && filepath.Separator != '\\' {
+			return false
+		}
+	}
+	return true
+}
+
 // buildVhostConf 拼出一个域名的整份配置:一个 server 块,每个端点一个 location。
 // 纯函数(本机事实全从 env 传入),好在没有 nginx 的机器上也能验证输出。
 func buildVhostConf(opt VhostOptions, certFile, keyFile string, env nginxEnv) string {
@@ -662,7 +719,8 @@ func buildVhostConf(opt VhostOptions, certFile, keyFile string, env nginxEnv) st
 	var locations strings.Builder
 	for _, ep := range opt.Endpoints {
 		path := normalizeProxyPath(ep.Path)
-		locations.WriteString("\n    # " + ep.Name + "\n")
+		commentName := strings.NewReplacer("\r", "", "\n", "").Replace(ep.Name)
+		locations.WriteString("\n    # " + commentName + "\n")
 		// 手输对外地址时几乎一定会漏掉尾斜杠,而 location /app/ 是前缀匹配、配不上 /app。
 		// 补一条精确跳转,省掉一个必然会踩的 404。路径就是 / 时无需(也不能)加。
 		if trimmed := strings.TrimSuffix(path, "/"); trimmed != "" {
@@ -675,6 +733,8 @@ func buildVhostConf(opt VhostOptions, certFile, keyFile string, env nginxEnv) st
 			"        proxy_set_header X-Real-IP         $remote_addr;\n" +
 			"        proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;\n" +
 			"        proxy_set_header X-Forwarded-Proto $scheme;\n" +
+			"        proxy_set_header X-Forwarded-Host  $host;\n" +
+			"        proxy_set_header Forwarded         \"\";\n" +
 			"        # 面板的 /ws 推送通道要求升级握手直达上游。nginx 默认 HTTP/1.0 上游\n" +
 			"        # 且剥掉逐跳头,少了这三行 WebSocket 握手必 400。用 $http_connection 原样\n" +
 			"        # 透传而不是写死 \"upgrade\":后者会让每个普通请求也带上 Connection: upgrade,\n" +
@@ -1027,8 +1087,14 @@ func (a *AcmeService) precheckVhost(opt *VhostOptions) (certFile, keyFile string
 		return "", "", common.NewErrorf("%s 没有需要反代的服务", opt.Domain)
 	}
 	for _, ep := range opt.Endpoints {
-		if ep.Port <= 0 {
+		if ep.Port <= 0 || ep.Port > 65535 {
 			return "", "", common.NewErrorf("%s 的端口无效: %d", ep.Name, ep.Port)
+		}
+		if !validNginxPath(ep.Path) {
+			return "", "", common.NewErrorf("%s 的路径含非法字符: %q", ep.Name, ep.Path)
+		}
+		if !validNginxListen(ep.Listen) {
+			return "", "", common.NewErrorf("%s 的监听地址无效: %q", ep.Name, ep.Listen)
 		}
 	}
 
@@ -1044,7 +1110,14 @@ func (a *AcmeService) precheckVhost(opt *VhostOptions) (certFile, keyFile string
 			"(Alpine 通常是 /etc/nginx/http.d,源码编译的 nginx 可能没有此目录)", nginxConfDir())
 	}
 
-	return resolveDomainCert(opt.Domain, opt.CertFile, opt.KeyFile)
+	certFile, keyFile, err = resolveDomainCert(opt.Domain, opt.CertFile, opt.KeyFile)
+	if err != nil {
+		return "", "", err
+	}
+	if !validNginxFilePath(certFile) || !validNginxFilePath(keyFile) {
+		return "", "", common.NewError("证书或私钥路径含非法字符")
+	}
+	return certFile, keyFile, nil
 }
 
 // CheckVhosts answers two questions without writing a byte or reloading nginx:
@@ -1099,6 +1172,12 @@ func (a *AcmeService) CheckVhosts(specs []VhostOptions) (drift bool, err error) 
 // 调用方必须在这里成功之后才把面板/订阅切成明文 HTTP —— 顺序反了就会出现
 // 「服务不再终结 TLS,前面又没人接管」的窗口,而关掉开关的入口正在那个打不开的页面里。
 func (a *AcmeService) EnsureVhost(opt VhostOptions) (*VhostResult, error) {
+	vhostSyncMu.Lock()
+	defer vhostSyncMu.Unlock()
+	return a.ensureVhostLocked(opt)
+}
+
+func (a *AcmeService) ensureVhostLocked(opt VhostOptions) (*VhostResult, error) {
 	certFile, keyFile, err := a.precheckVhost(&opt)
 	if err != nil {
 		return nil, err
@@ -1274,6 +1353,8 @@ func sweepStaleVhosts(dir string, wanted map[string]bool, owner string) (removed
 // 清理只扫 s-ui-proxy-* 前缀,碰不到 ACME 验证块,更碰不到用户自己写的配置;
 // 而且只删带本实例标识的文件(见 sweepStaleVhosts),碰不到同机另一个面板生成的反代。
 func (a *AcmeService) SyncVhosts(specs []VhostOptions) ([]*VhostResult, error) {
+	vhostSyncMu.Lock()
+	defer vhostSyncMu.Unlock()
 	if !acmeSupported() {
 		if len(specs) == 0 {
 			return nil, nil
@@ -1362,7 +1443,7 @@ func (a *AcmeService) SyncVhosts(specs []VhostOptions) ([]*VhostResult, error) {
 		// 路径口径与 EnsureVhost 内部一致(只 TrimSpace,不额外 ToLower)
 		confPath := proxyConfPath(strings.TrimSpace(spec.Domain))
 		prev, readErr := os.ReadFile(confPath)
-		res, err := a.EnsureVhost(spec)
+		res, err := a.ensureVhostLocked(spec)
 		if err != nil {
 			// 失败的这个域名 EnsureVhost 已自行回滚;这里还原它之前【已成功】的那些
 			rollbackApplied()
@@ -1391,9 +1472,9 @@ func ensureAcmeSh() (bin, home string, err error) {
 		return bin, home, nil
 	}
 	logger.Info("acme.sh 未安装,开始自动安装...")
-	installScript := "export HOME=/root; " +
-		"if command -v curl >/dev/null 2>&1; then curl https://get.acme.sh | sh; " +
-		"else wget -O - https://get.acme.sh | sh; fi"
+	installScript := "set -e; export HOME=/root; " +
+		"if command -v curl >/dev/null 2>&1; then curl -fsSL --proto '=https' --tlsv1.2 https://get.acme.sh | sh; " +
+		"else wget --https-only -qO - https://get.acme.sh | sh; fi"
 	out, e := acmeRun(acmeInstallTO, "/root", "sh", "-c", installScript)
 	if e != nil {
 		return "", "", common.NewErrorf("自动安装 acme.sh 失败,请在服务器手动安装(s-ui 脚本 SSL 菜单)。详情:\n%s", out)
@@ -1815,25 +1896,37 @@ func (a *AcmeService) RemoveCert(domain string) error {
 	// acme.sh 会把证书目录留在原地(它自己的文档也这么说),这里一并清掉,
 	// 否则列表里那条会因为目录还在而阴魂不散。
 	// 目录在 acme.sh 的家目录下(可执行文件所在处),不是 home 那个上级目录。
-	dataDir := filepath.Dir(bin)
-	for _, dir := range []string{
-		filepath.Join(dataDir, domain),
-		filepath.Join(dataDir, domain+"_ecc"),
-	} {
-		if st, err := os.Stat(dir); err == nil && st.IsDir() {
-			if err := os.RemoveAll(dir); err != nil {
-				logger.Warning("已从 acme.sh 移除 ", domain, ",但删除目录失败 ", dir, ": ", err)
+	removeMatchingDirs := func(parent string, targets ...string) {
+		entries, readErr := os.ReadDir(parent)
+		if readErr != nil {
+			for _, name := range targets {
+				dir := filepath.Join(parent, name)
+				if st, err := os.Stat(dir); err == nil && st.IsDir() {
+					if err := os.RemoveAll(dir); err != nil {
+						logger.Warning("删除证书目录失败 ", dir, ": ", err)
+					}
+				}
+			}
+			return
+		}
+		for _, entry := range entries {
+			if !entry.IsDir() {
+				continue
+			}
+			for _, target := range targets {
+				if strings.EqualFold(entry.Name(), target) {
+					dir := filepath.Join(parent, entry.Name())
+					if err := os.RemoveAll(dir); err != nil {
+						logger.Warning("删除证书目录失败 ", dir, ": ", err)
+					}
+					break
+				}
 			}
 		}
 	}
-	// 安装到 /root/cert/<域名>/ 的那份也删掉:留着会让人以为证书还在正常轮换,
-	// 实际上已经没人续期了。用户自己指定到别处的路径不碰(不在 certBaseDir() 下)。
-	installed := filepath.Join(certBaseDir(), domain)
-	if st, err := os.Stat(installed); err == nil && st.IsDir() {
-		if err := os.RemoveAll(installed); err != nil {
-			logger.Warning("删除已安装的证书目录失败 ", installed, ": ", err)
-		}
-	}
+	dataDir := filepath.Dir(bin)
+	removeMatchingDirs(dataDir, domain, domain+"_ecc")
+	removeMatchingDirs(certBaseDir(), domain)
 	logger.Info("已删除证书:", domain)
 	return nil
 }

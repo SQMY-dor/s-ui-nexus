@@ -1,19 +1,18 @@
 # PowerShell script for building S-UI Next on Windows
 param(
+    [ValidateSet("amd64", "386", "arm64")]
     [string]$Architecture = "amd64",
-    [switch]$NoCGO,
     [switch]$Help
 )
 
 Set-Location (Resolve-Path (Join-Path $PSScriptRoot ".."))
 
 if ($Help) {
-    Write-Host "Usage: .\build-windows.ps1 [-Architecture <arch>] [-NoCGO] [-Help]"
-    Write-Host "Architectures: amd64, 386, arm64"
+    Write-Host "Usage: .\build-windows.ps1 [-Architecture <arch>] [-Help]"
+    Write-Host "Architectures: amd64, 386, arm64 (CGO with a MinGW/LLVM-MinGW compiler is required for SQLite)"
     Write-Host "Examples:"
     Write-Host "  .\build-windows.ps1                    # Build for amd64 with CGO"
-    Write-Host "  .\build-windows.ps1 -Architecture 386 # Build for 32-bit Windows"
-    Write-Host "  .\build-windows.ps1 -NoCGO            # Build without CGO"
+    Write-Host "  .\build-windows.ps1 -Architecture 386  # Build for 32-bit Windows"
     exit 0
 }
 
@@ -53,7 +52,7 @@ Push-Location frontend
 
 try {
     Write-Host "Installing dependencies..." -ForegroundColor Cyan
-    npm install
+    npm ci
     if ($LASTEXITCODE -ne 0) {
         throw "Failed to install frontend dependencies"
     }
@@ -88,39 +87,23 @@ Write-Host "Building backend..." -ForegroundColor Yellow
 # Set environment variables
 $env:GOOS = "windows"
 $env:GOARCH = $Architecture
+$env:CGO_ENABLED = "1"
+Write-Host "Building with CGO for windows/$Architecture..." -ForegroundColor Yellow
 
-if ($NoCGO) {
-    $env:CGO_ENABLED = "0"
-    Write-Host "Building without CGO..." -ForegroundColor Yellow
-} else {
-    $env:CGO_ENABLED = "1"
-    Write-Host "Building with CGO..." -ForegroundColor Yellow
-}
-
-# Build command
-$buildCmd = "go build -ldflags `"-w -s`" -tags `"with_quic,with_grpc,with_utls,with_acme,with_gvisor,with_tailscale`" -o sui.exe main.go"
+$buildArgs = @(
+    "build",
+    "-ldflags=-w -s -checklinkname=0",
+    "-tags", "with_quic,with_grpc,with_utls,with_acme,with_gvisor,badlinkname,tfogo_checklinkname0,with_tailscale",
+    "-o", "sui.exe",
+    "main.go"
+)
 
 try {
-    Invoke-Expression $buildCmd
+    & go @buildArgs
     if ($LASTEXITCODE -ne 0) {
-        if (!$NoCGO) {
-            Write-Host "CGO build failed, trying without CGO..." -ForegroundColor Yellow
-            $env:CGO_ENABLED = "0"
-            Invoke-Expression $buildCmd
-            if ($LASTEXITCODE -ne 0) {
-                throw "Failed to build backend even without CGO"
-            }
-            Write-Host "Built without CGO (some features may be limited)" -ForegroundColor Yellow
-        } else {
-            throw "Failed to build backend"
-        }
-    } else {
-        if ($env:CGO_ENABLED -eq "1") {
-            Write-Host "Built successfully with CGO" -ForegroundColor Green
-        } else {
-            Write-Host "Built successfully without CGO" -ForegroundColor Green
-        }
+        throw "Failed to build backend. Ensure a MinGW/LLVM-MinGW C compiler is available in PATH (SQLite requires CGO_ENABLED=1)."
     }
+    Write-Host "Built successfully with CGO" -ForegroundColor Green
 } catch {
     Write-Host "Error: $_" -ForegroundColor Red
     Read-Host "Press Enter to exit"

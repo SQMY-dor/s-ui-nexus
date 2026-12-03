@@ -14,6 +14,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -131,8 +132,51 @@ func pinVerifier(pin string) func([][]byte, [][]*x509.Certificate) error {
 	}
 }
 
+func validateNodeBaseURL(rawURL string) error {
+	trimmed := strings.TrimSpace(strings.TrimRight(rawURL, "/"))
+	parsed, err := url.Parse(trimmed)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Hostname() == "" {
+		return common.NewError("node baseUrl must be a valid http:// or https:// URL")
+	}
+	if ip := net.ParseIP(parsed.Hostname()); ip != nil {
+		if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
+			return common.NewError("node baseUrl cannot target link-local or unspecified addresses")
+		}
+	}
+	return nil
+}
+
+func sameNodeOrigin(left, right string) bool {
+	u1, err1 := url.Parse(strings.TrimSpace(strings.TrimRight(left, "/")))
+	u2, err2 := url.Parse(strings.TrimSpace(strings.TrimRight(right, "/")))
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	scheme1 := strings.ToLower(u1.Scheme)
+	scheme2 := strings.ToLower(u2.Scheme)
+	if scheme1 != scheme2 {
+		return false
+	}
+	defaultPort := func(scheme, port string) string {
+		if port != "" {
+			return port
+		}
+		if scheme == "https" {
+			return "443"
+		}
+		return "80"
+	}
+	return strings.EqualFold(u1.Hostname(), u2.Hostname()) &&
+		defaultPort(scheme1, u1.Port()) == defaultPort(scheme2, u2.Port())
+}
+
 func buildNodeHTTPClient(n *model.Node) *http.Client {
-	client := &http.Client{Timeout: nodeProbeTimeout}
+	client := &http.Client{
+		Timeout: nodeProbeTimeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 	if strings.HasPrefix(strings.ToLower(n.BaseUrl), "https://") {
 		tlsConfig := &tls.Config{}
 		if pin := normalizeCertPin(n.CertPin); pin != "" {
@@ -193,6 +237,9 @@ func invalidateNodeClient(id uint) {
 // nodeGet calls a remote panel's apiv2 GET action and unwraps the
 // {success,msg,obj} envelope (api/utils.go) into obj.
 func (s *NodeService) nodeGet(n *model.Node, client *http.Client, action string, q url.Values) (json.RawMessage, error) {
+	if err := validateNodeBaseURL(n.BaseUrl); err != nil {
+		return nil, err
+	}
 	u := nodeApiURL(n, action)
 	if len(q) > 0 {
 		u += "?" + q.Encode()
@@ -366,16 +413,20 @@ func (s *NodeService) TestNode(data json.RawMessage) (NodeStatus, error) {
 		return NodeStatus{}, err
 	}
 	node.BaseUrl = strings.TrimSpace(strings.TrimRight(node.BaseUrl, "/"))
-	if !strings.HasPrefix(node.BaseUrl, "http://") && !strings.HasPrefix(node.BaseUrl, "https://") {
-		return NodeStatus{}, common.NewError("baseUrl must start with http:// or https://")
+	if err = validateNodeBaseURL(node.BaseUrl); err != nil {
+		return NodeStatus{}, err
 	}
 	if node.Token == "" && node.Id > 0 {
-		var oldToken string
-		err = database.GetDB().Model(model.Node{}).Select("token").Where("id = ?", node.Id).Find(&oldToken).Error
+		var oldNode model.Node
+		err = database.GetDB().Model(model.Node{}).Select("base_url", "token").Where("id = ?", node.Id).First(&oldNode).Error
 		if err != nil {
 			return NodeStatus{}, err
 		}
-		node.Token = oldToken
+		if sameNodeOrigin(oldNode.BaseUrl, node.BaseUrl) {
+			node.Token = oldNode.Token
+		} else {
+			return NodeStatus{}, common.NewError("node API token is required when changing baseUrl")
+		}
 	}
 	client := buildNodeHTTPClient(&node)
 	defer closeIdle(client)
@@ -431,23 +482,6 @@ func (s *NodeService) GetAllWithStatus() ([]map[string]interface{}, error) {
 	return nodes, nil
 }
 
-// redactNodeToken masks a plaintext token in the audit payload before it is
-// written to the Changes table, which flows back to the UI via GET
-// api/changes. The del payload is a bare id — returned untouched.
-func redactNodeToken(data json.RawMessage) json.RawMessage {
-	var m map[string]interface{}
-	if err := json.Unmarshal(data, &m); err != nil {
-		return data
-	}
-	if token, ok := m["token"].(string); ok && token != "" {
-		m["token"] = "***"
-		if redacted, err := json.Marshal(m); err == nil {
-			return redacted
-		}
-	}
-	return data
-}
-
 func (s *NodeService) Save(tx *gorm.DB, act string, data json.RawMessage) error {
 	var err error
 
@@ -463,8 +497,8 @@ func (s *NodeService) Save(tx *gorm.DB, act string, data json.RawMessage) error 
 			return common.NewError("node name is required")
 		}
 		node.BaseUrl = strings.TrimSpace(strings.TrimRight(node.BaseUrl, "/"))
-		if !strings.HasPrefix(node.BaseUrl, "http://") && !strings.HasPrefix(node.BaseUrl, "https://") {
-			return common.NewError("node baseUrl must start with http:// or https://")
+		if err = validateNodeBaseURL(node.BaseUrl); err != nil {
+			return err
 		}
 		node.WebPath = normalizeWebPath(node.WebPath)
 		node.CertPin = normalizeCertPin(node.CertPin)
@@ -477,16 +511,6 @@ func (s *NodeService) Save(tx *gorm.DB, act string, data json.RawMessage) error 
 			if node.Id == 0 {
 				return common.NewError("node id is required")
 			}
-			// Empty token on edit means "keep the stored one" — the UI never
-			// sees the token, so it cannot send it back.
-			if node.Token == "" {
-				var oldToken string
-				err = tx.Model(model.Node{}).Select("token").Where("id = ?", node.Id).Find(&oldToken).Error
-				if err != nil {
-					return err
-				}
-				node.Token = oldToken
-			}
 			// last_seen is heartbeat-owned; don't let a stale form value clobber it.
 			// s-ui-nexus: the sync bookkeeping (dirty, last_sync, traffic
 			// baselines) is server-owned too. tx.Save writes every column, and
@@ -494,9 +518,18 @@ func (s *NodeService) Save(tx *gorm.DB, act string, data json.RawMessage) error 
 			// traffic collection would fold each client's whole cumulative
 			// node counter into the master a second time.
 			var oldNode model.Node
-			err = tx.Model(model.Node{}).Select("name", "last_seen", "dirty", "last_sync", "baselines").Where("id = ?", node.Id).Find(&oldNode).Error
+			err = tx.Model(model.Node{}).Select("name", "base_url", "token", "last_seen", "dirty", "last_sync", "baselines").Where("id = ?", node.Id).First(&oldNode).Error
 			if err != nil {
 				return err
+			}
+			// Empty token on edit means "keep the stored one" only when the target
+			// node origin has not changed.
+			if node.Token == "" {
+				if sameNodeOrigin(oldNode.BaseUrl, node.BaseUrl) {
+					node.Token = oldNode.Token
+				} else {
+					return common.NewError("node API token is required when changing baseUrl")
+				}
 			}
 			oldName = oldNode.Name
 			node.LastSeen = oldNode.LastSeen
@@ -583,7 +616,7 @@ func renameNodeLinkPrefix(tx *gorm.DB, oldName, newName string) error {
 		}
 		changed := false
 		for _, l := range links {
-			if strings.HasPrefix(l["remark"], oldPrefix) {
+			if l["type"] != "local" && strings.HasPrefix(l["remark"], oldPrefix) {
 				l["remark"] = newPrefix + strings.TrimPrefix(l["remark"], oldPrefix)
 				changed = true
 			}

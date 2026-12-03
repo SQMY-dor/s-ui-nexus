@@ -725,6 +725,7 @@ const _zhHans = <String, String>{
 };
 
 const _ja = <String, String>{
+  'common.copyFailed': 'コピーに失敗しました。もう一度お試しください。',
   'common.cancel': 'キャンセル',
   'common.confirm': '確認',
   'common.save': '保存',
@@ -1019,6 +1020,7 @@ const _ja = <String, String>{
 };
 
 const _fr = <String, String>{
+  'common.copyFailed': 'Échec de la copie. Veuillez réessayer.',
   'common.cancel': 'Annuler',
   'common.confirm': 'Confirmer',
   'common.save': 'Enregistrer',
@@ -1313,6 +1315,7 @@ const _fr = <String, String>{
 };
 
 const _la = <String, String>{
+  'common.copyFailed': 'Exscriptio defecit. Iterum conare.',
   'common.cancel': 'Abrogare',
   'common.confirm': 'Confirmare',
   'common.save': 'Servare',
@@ -1607,6 +1610,7 @@ const _la = <String, String>{
 };
 
 const _vi = <String, String>{
+  'common.copyFailed': 'Sao chép thất bại. Vui lòng thử lại.',
   'common.cancel': 'Hủy', 'common.confirm': 'Xác nhận', 'common.save': 'Lưu', 'common.saveAndApply': 'Lưu và áp dụng', 'common.close': 'Đóng',
   'option.roaming_client': 'Client chuyển vùng', 'option.static_peer': 'Peer tĩnh', 'option.site_to_site': 'Site-to-site', 'option.virtual_network': 'Mạng ảo WireGuard', 'option.single_peer': 'Route host của peer cụ thể', 'option.custom': 'Mạng tùy chỉnh', 'option.full_tunnel': 'Full tunnel',
   'common.delete': 'Xóa', 'common.refresh': 'Làm mới', 'common.refreshed': 'Đã làm mới', 'common.search': 'Tìm kiếm',
@@ -1726,6 +1730,7 @@ const _vi = <String, String>{
 };
 
 const _ru = <String, String>{
+  'common.copyFailed': 'Не удалось скопировать. Попробуйте ещё раз.',
   'common.cancel': 'Отмена', 'common.confirm': 'Подтвердить', 'common.save': 'Сохранить', 'common.saveAndApply': 'Сохранить и применить', 'common.close': 'Закрыть',
   'option.roaming_client': 'Мобильный клиент', 'option.static_peer': 'Статический пир', 'option.site_to_site': 'Сеть-сеть', 'option.virtual_network': 'Виртуальные сети WireGuard', 'option.single_peer': 'Маршруты к выбранному пиру', 'option.custom': 'Пользовательские сети', 'option.full_tunnel': 'Полный туннель',
   'common.delete': 'Удалить', 'common.refresh': 'Обновить', 'common.refreshed': 'Обновлено', 'common.search': 'Поиск',
@@ -1845,6 +1850,7 @@ const _ru = <String, String>{
 };
 
 const _fa = <String, String>{
+  'common.copyFailed': 'کپی ناموفق بود. لطفاً دوباره تلاش کنید.',
   'common.cancel': 'لغو', 'common.confirm': 'تأیید', 'common.save': 'ذخیره', 'common.saveAndApply': 'ذخیره و اعمال', 'common.close': 'بستن',
   'option.roaming_client': 'کلاینت رومینگ', 'option.static_peer': 'همتای ثابت', 'option.site_to_site': 'سایت به سایت', 'option.virtual_network': 'شبکه‌های مجازی WireGuard', 'option.single_peer': 'مسیر میزبان همتای مشخص', 'option.custom': 'شبکه‌های سفارشی', 'option.full_tunnel': 'تونل کامل',
   'common.delete': 'حذف', 'common.refresh': 'تازه‌سازی', 'common.refreshed': 'تازه شد', 'common.search': 'جستجو',
@@ -1966,7 +1972,7 @@ const _fa = <String, String>{
 final _messages = <String, Map<String, String>>{
   'en': _en,
   'zhHans': {..._en, ..._zhHans},
-  'zhHant': {..._en, ..._zhHans, 'common.language': '語言'},
+  'zhHant': {..._en, ..._zhHans, 'common.language': '語言', 'common.copyFailed': '複製失敗，請重試。'},
   'ja': {..._en, ..._ja},
   'fr': {..._en, ..._fr},
   'la': {..._en, ..._la},

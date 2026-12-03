@@ -39,6 +39,7 @@ class _ResourcePageState extends State<ResourcePage> {
   }
 
   Future<void> load() async {
+    if (!mounted) return;
     setState(() {
       loading = true;
       error = null;
@@ -62,13 +63,71 @@ class _ResourcePageState extends State<ResourcePage> {
 
   dynamic template() => VisualEditorSchema.forResource(widget.resource).defaultValue();
 
-  Future<void> edit(dynamic item, String action) async {
+  Future<dynamic> _fetchFullItem(dynamic item) async {
+    if (item is! Map || item['id'] == null) return item;
+    if (widget.resource != 'clients' && widget.resource != 'inbounds') return item;
+    final notFoundMessage = context.tr('resource.userNotFound');
+    final result = await context.read<AppState>().getResource(widget.resource, id: item['id'].toString());
+    final list = result is List ? result : const [];
+    if (list.isEmpty || list.first is! Map) {
+      throw FormatException(notFoundMessage);
+    }
+    return Map<String, dynamic>.from(list.first as Map);
+  }
+
+  Map<String, dynamic> _prepareClone(Map<String, dynamic> source) {
+    final clone = Map<String, dynamic>.from(jsonDecode(jsonEncode(source)) as Map);
+    clone['id'] = 0;
+    if (widget.resource == 'clients') {
+      clone['subId'] = '';
+      clone['up'] = 0;
+      clone['down'] = 0;
+      clone['totalUp'] = 0;
+      clone['totalDown'] = 0;
+    }
+    if (widget.resource == 'endpoints') {
+      void stripRedacted(Map<dynamic, dynamic> map) {
+        for (final key in map.keys.toList()) {
+          final k = key.toString();
+          final v = map[key];
+          if (k.endsWith('_set') || k.endsWith('_clear')) {
+            map.remove(key);
+          } else if (v is String && (v == '[redacted]' || v.contains('•'))) {
+            map[key] = '';
+          } else if (v is Map) {
+            stripRedacted(v);
+          } else if (v is List) {
+            for (final elem in v) {
+              if (elem is Map) stripRedacted(elem);
+            }
+          }
+        }
+      }
+      stripRedacted(clone);
+    }
+    return clone;
+  }
+
+  Future<void> edit(dynamic item, String action, {bool isClone = false}) async {
+    dynamic editable = item;
+    if (action == 'edit' || isClone) {
+      try {
+        editable = await _fetchFullItem(item);
+        if (!mounted) return;
+        if (isClone && editable is Map) {
+          editable = _prepareClone(Map<String, dynamic>.from(editable));
+        }
+      } catch (exception) {
+        if (mounted) showMessage(context, exception.toString(), error: true);
+        return;
+      }
+    }
     await showDialog<bool>(
       context: context,
       builder: (_) => VisualEditorDialog(
         title: '${widget.title} · ${_actionName(action)}',
         resource: widget.resource,
-        initialValue: item,
+        initialValue: editable,
         onSave: (value) async {
           final result = await context.read<AppState>().saveResource(widget.resource, action, value, apply: true);
           if (mounted) showSaveResult(context, result);
@@ -183,13 +242,15 @@ class _ResourcePageState extends State<ResourcePage> {
       final subBase = panel is Map ? panel['subURI']?.toString() ?? '' : '';
       final values = <_QrValue>[];
       if (subBase.isNotEmpty) {
+        final normalizedBase = subBase.endsWith('/') ? subBase : '$subBase/';
         final subId = client['subId']?.toString().trim().isNotEmpty == true ? client['subId'].toString() : client['name'].toString();
-        final subscription = '$subBase${Uri.encodeComponent(subId)}';
+        final subscription = '$normalizedBase${Uri.encodeComponent(subId)}';
+        final encodedName = Uri.encodeComponent(client['name']?.toString() ?? '');
         values.addAll([
           _QrValue(context.tr('resource.subscription'), subscription),
           _QrValue(context.tr('resource.jsonSubscription'), '$subscription?format=json'),
           _QrValue(context.tr('resource.clashSubscription'), '$subscription?format=clash'),
-          _QrValue(context.tr('resource.singboxImport'), 'sing-box://import-remote-profile?url=${Uri.encodeComponent('$subscription?format=json')}#${client['name']}'),
+          _QrValue(context.tr('resource.singboxImport'), 'sing-box://import-remote-profile?url=${Uri.encodeComponent('$subscription?format=json')}#$encodedName'),
         ]);
       }
       final links = client['links'];
@@ -270,7 +331,23 @@ class _ResourcePageState extends State<ResourcePage> {
                       children: [
                         Text(value.label, style: Theme.of(context).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700)),
                         const SizedBox(height: 12),
-                        LayoutBuilder(builder: (context, constraints) => ColoredBox(color: Colors.white, child: Padding(padding: const EdgeInsets.all(10), child: QrImageView(data: value.value, size: (constraints.maxWidth - 20).clamp(0, 260).toDouble())))),
+                        LayoutBuilder(
+                          builder: (context, constraints) => ColoredBox(
+                            color: Colors.white,
+                            child: Padding(
+                              padding: const EdgeInsets.all(10),
+                              child: QrImageView(
+                                data: value.value,
+                                size: (constraints.maxWidth - 20).clamp(0, 260).toDouble(),
+                                errorStateBuilder: (context, _) => SizedBox(
+                                  width: (constraints.maxWidth - 20).clamp(0, 260).toDouble(),
+                                  height: 120,
+                                  child: const Center(child: Icon(Icons.qr_code_2, size: 48, color: Colors.black45)),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
                         const SizedBox(height: 10),
                         SelectableText(value.value, maxLines: 4),
                         TextButton.icon(onPressed: () => copyText(context, value.value), icon: const Icon(Icons.copy), label: Text(context.t('resource.copy'))),
@@ -348,8 +425,7 @@ class _ResourcePageState extends State<ResourcePage> {
                 edit(item, 'edit');
                 return;
               case 'clone':
-                final clone = Map<String, dynamic>.from(item)..['id'] = 0;
-                edit(clone, 'new');
+                edit(item, 'new', isClone: true);
                 return;
               case 'copy':
                 copyText(context, prettyJson(item));
@@ -383,7 +459,7 @@ class _ResourcePageState extends State<ResourcePage> {
     );
   }
 
-  String _actionName(String action) => {'new': context.t('resource.new'), 'edit': context.t('resource.edit')}[action] ?? action;
+  String _actionName(String action) => {'new': context.tr('resource.new'), 'edit': context.tr('resource.edit')}[action] ?? action;
 }
 
 class _QrValue {

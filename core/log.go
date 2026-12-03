@@ -26,9 +26,7 @@ func (p PlatformWriter) WriteMessage(level log.Level, message string) {
 		suiLog.Info(message)
 	case log.LevelWarn:
 		suiLog.Warning(message)
-	case log.LevelPanic:
-	case log.LevelFatal:
-	case log.LevelError:
+	case log.LevelPanic, log.LevelFatal, log.LevelError:
 		suiLog.Error(message)
 	default:
 		suiLog.Debug(message)
@@ -65,21 +63,21 @@ func NewFactory(options log.Options) (log.Factory, error) {
 		FullTimestamp:    logOptions.Timestamp,
 		TimestampFormat:  "-0700 2006-01-02 15:04:05",
 	}
+	logLevel := log.LevelTrace
+	if logOptions.Level != "" {
+		parsedLevel, err := log.ParseLevel(logOptions.Level)
+		if err != nil {
+			return nil, common.Error("parse log level", err)
+		}
+		logLevel = parsedLevel
+	}
 	factory := NewDefaultFactory(
 		options.Context,
 		logFormatter,
 		logWriter,
 		logFilePath,
 	)
-	if logOptions.Level != "" {
-		logLevel, err := log.ParseLevel(logOptions.Level)
-		if err != nil {
-			return nil, common.Error("parse log level", err)
-		}
-		factory.SetLevel(logLevel)
-	} else {
-		factory.SetLevel(log.LevelTrace)
-	}
+	factory.SetLevel(logLevel)
 	return factory, nil
 }
 
@@ -102,13 +100,15 @@ func NewDefaultFactory(
 	writer io.Writer,
 	filePath string,
 ) log.ObservableFactory {
+	subscriber := observable.NewSubscriber[log.Entry](128)
 	factory := &defaultFactory{
 		ctx:        ctx,
 		formatter:  formatter,
 		writer:     writer,
 		filePath:   filePath,
 		level:      log.LevelTrace,
-		subscriber: observable.NewSubscriber[log.Entry](128),
+		subscriber: subscriber,
+		observer:   observable.NewObserver[log.Entry](subscriber, 64),
 	}
 	return factory
 }
@@ -149,10 +149,16 @@ func (f *defaultFactory) NewLogger(tag string) log.ContextLogger {
 }
 
 func (f *defaultFactory) Subscribe() (subscription observable.Subscription[log.Entry], done <-chan struct{}, err error) {
+	if f.observer == nil {
+		return nil, nil, common.Error("log observer is not initialized")
+	}
 	return f.observer.Subscribe()
 }
 
 func (f *defaultFactory) UnSubscribe(sub observable.Subscription[log.Entry]) {
+	if f.observer == nil {
+		return
+	}
 	f.observer.UnSubscribe(sub)
 }
 
@@ -167,21 +173,29 @@ func (l *observableLogger) Log(ctx context.Context, level log.Level, args []any)
 		return
 	}
 	msg := F.ToString(args...)
+	tagged := msg
+	if l.tag != "" {
+		tagged = "[" + l.tag + "] " + msg
+	}
 	switch level {
 	case log.LevelInfo:
-		suiLog.Info(l.tag, msg)
+		suiLog.Info(tagged)
 	case log.LevelWarn:
-		suiLog.Warning(l.tag, msg)
-	case log.LevelPanic:
-	case log.LevelFatal:
-	case log.LevelError:
-		suiLog.Error(l.tag, msg)
+		suiLog.Warning(tagged)
+	case log.LevelPanic, log.LevelFatal, log.LevelError:
+		suiLog.Error(tagged)
 	default:
-		suiLog.Debug(l.tag, msg)
+		suiLog.Debug(tagged)
+	}
+	if l.subscriber != nil {
+		l.subscriber.Emit(log.Entry{
+			Level:   level,
+			Message: tagged,
+		})
 	}
 	if (l.filePath != "" || l.writer != os.Stderr) && l.writer != nil {
 		message := l.formatter.Format(ctx, level, l.tag, msg, time.Now())
-		l.writer.Write([]byte(message))
+		_, _ = l.writer.Write([]byte(message))
 	}
 }
 

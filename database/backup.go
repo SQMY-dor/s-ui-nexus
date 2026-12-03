@@ -2,6 +2,7 @@ package database
 
 import (
 	"bytes"
+	"database/sql"
 	"fmt"
 	"io"
 	"mime/multipart"
@@ -76,6 +77,9 @@ func GetDb(exclude string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err = migrateCertTables(backupDb); err != nil {
+		return nil, err
+	}
 
 	var nodes []model.Node
 	var settings []model.Setting
@@ -91,128 +95,159 @@ func GetDb(exclude string) ([]byte, error) {
 	var clients []model.Client
 	var stats []model.Stats
 	var changes []model.Changes
+	var certs []model.Cert
 
-	// Perform scans and handle errors
-	if err := db.Model(&model.Setting{}).Scan(&settings).Error; err != nil {
-		return nil, err
-	} else if len(settings) > 0 {
-		if err := backupDb.Save(settings).Error; err != nil {
-			return nil, err
-		}
-	}
-	if err := db.Model(&model.Tls{}).Scan(&tls).Error; err != nil {
-		return nil, err
-	} else if len(tls) > 0 {
-		if err := backupDb.Save(tls).Error; err != nil {
-			return nil, err
-		}
-	}
-	if err := db.Model(&model.Inbound{}).Scan(&inbound).Error; err != nil {
-		return nil, err
-	} else if len(inbound) > 0 {
-		// Taken before the insert, which reads the default back into the rows.
-		off := disabledIds(inbound, func(r model.Inbound) (uint, bool) { return r.Id, r.Enable })
-		if err := backupDb.Save(inbound).Error; err != nil {
-			return nil, err
-		}
-		if err := keepDisabled(backupDb, &model.Inbound{}, off); err != nil {
-			return nil, err
-		}
-	}
-	if err := db.Model(&model.Outbound{}).Scan(&outbound).Error; err != nil {
-		return nil, err
-	} else if len(outbound) > 0 {
-		if err := backupDb.Save(outbound).Error; err != nil {
-			return nil, err
-		}
-	}
-	if err := db.Model(&model.Endpoint{}).Scan(&endpoint).Error; err != nil {
-		return nil, err
-	} else if len(endpoint) > 0 {
-		if err := backupDb.Save(endpoint).Error; err != nil {
-			return nil, err
-		}
-	}
-	if err := db.Model(&model.ManagedRouteRule{}).Scan(&managedRoutes).Error; err != nil {
-		return nil, err
-	} else if len(managedRoutes) > 0 {
-		if err := backupDb.Save(managedRoutes).Error; err != nil {
-			return nil, err
-		}
-	}
-	if err := db.Model(&model.Service{}).Scan(&services).Error; err != nil {
-		return nil, err
-	} else if len(services) > 0 {
-		if err := backupDb.Save(services).Error; err != nil {
-			return nil, err
-		}
-	}
-	if err := db.Model(&model.User{}).Scan(&users).Error; err != nil {
-		return nil, err
-	} else if len(users) > 0 {
-		if err := backupDb.Save(users).Error; err != nil {
-			return nil, err
-		}
-	}
-	if err := db.Model(&model.PasskeyCredential{}).Scan(&passkeys).Error; err != nil {
-		return nil, err
-	} else if len(passkeys) > 0 {
-		if err := backupDb.Save(passkeys).Error; err != nil {
-			return nil, err
-		}
-	}
-	if err := db.Model(&model.Tokens{}).Scan(&tokens).Error; err != nil {
-		return nil, err
-	} else if len(tokens) > 0 {
-		if err := backupDb.Save(tokens).Error; err != nil {
-			return nil, err
-		}
-	}
-	if err := db.Model(&model.Client{}).Scan(&clients).Error; err != nil {
-		return nil, err
-	} else if len(clients) > 0 {
-		if err := backupDb.Save(clients).Error; err != nil {
-			return nil, err
-		}
-	}
-	// Node rows carry the apiv2 token this panel authenticates to each node
-	// with (write-only in the UI), so a backup without them cannot rebuild a
-	// cluster. Ported from shenaba/2s-ui (GPL-3.0).
-	if err := db.Model(&model.Node{}).Scan(&nodes).Error; err != nil {
-		return nil, err
-	} else if len(nodes) > 0 {
-		off := disabledIds(nodes, func(r model.Node) (uint, bool) { return r.Id, r.Enable })
-		if err := backupDb.Save(nodes).Error; err != nil {
-			return nil, err
-		}
-		if err := keepDisabled(backupDb, &model.Node{}, off); err != nil {
-			return nil, err
-		}
+	const backupBatchSize = 100
+
+	srcDB := GetDB()
+	if srcDB == nil {
+		return nil, common.NewError("database is not initialized")
 	}
 
-	if !exclude_stats {
-		if err := db.Model(&model.Stats{}).Scan(&stats).Error; err != nil {
-			return nil, err
+	// Read a consistent snapshot from the live database without performing
+	// destination disk writes while the source transaction is held open.
+	err = srcDB.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Model(&model.Setting{}).Scan(&settings).Error; err != nil {
+			return err
+		}
+		if err := tx.Model(&model.Tls{}).Scan(&tls).Error; err != nil {
+			return err
+		}
+		if err := tx.Model(&model.Inbound{}).Scan(&inbound).Error; err != nil {
+			return err
+		}
+		if err := tx.Model(&model.Outbound{}).Scan(&outbound).Error; err != nil {
+			return err
+		}
+		if err := tx.Model(&model.Endpoint{}).Scan(&endpoint).Error; err != nil {
+			return err
+		}
+		if err := tx.Model(&model.ManagedRouteRule{}).Scan(&managedRoutes).Error; err != nil {
+			return err
+		}
+		if err := tx.Model(&model.Service{}).Scan(&services).Error; err != nil {
+			return err
+		}
+		if err := tx.Model(&model.User{}).Scan(&users).Error; err != nil {
+			return err
+		}
+		if err := tx.Model(&model.PasskeyCredential{}).Scan(&passkeys).Error; err != nil {
+			return err
+		}
+		if err := tx.Model(&model.Tokens{}).Scan(&tokens).Error; err != nil {
+			return err
+		}
+		if err := tx.Model(&model.Client{}).Scan(&clients).Error; err != nil {
+			return err
+		}
+		// Node rows carry the apiv2 token this panel authenticates to each node
+		// with (write-only in the UI), so a backup without them cannot rebuild a
+		// cluster. Ported from shenaba/2s-ui (GPL-3.0).
+		if err := tx.Model(&model.Node{}).Scan(&nodes).Error; err != nil {
+			return err
+		}
+		if !exclude_stats {
+			if err := tx.Model(&model.Stats{}).Scan(&stats).Error; err != nil {
+				return err
+			}
+		}
+		if !exclude_changes {
+			if err := tx.Model(&model.Changes{}).Scan(&changes).Error; err != nil {
+				return err
+			}
+		}
+		// auto-https (ported from shenaba/2s-ui): manual certificate registrations
+		var certErr error
+		certs, certErr = readCertTables(tx)
+		return certErr
+	}, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+
+	err = backupDb.Transaction(func(btx *gorm.DB) error {
+		if len(settings) > 0 {
+			if err := btx.CreateInBatches(&settings, backupBatchSize).Error; err != nil {
+				return err
+			}
+		}
+		if len(tls) > 0 {
+			if err := btx.CreateInBatches(&tls, backupBatchSize).Error; err != nil {
+				return err
+			}
+		}
+		if len(inbound) > 0 {
+			// Taken before the insert, which reads the default back into the rows.
+			off := disabledIds(inbound, func(r model.Inbound) (uint, bool) { return r.Id, r.Enable })
+			if err := btx.CreateInBatches(&inbound, backupBatchSize).Error; err != nil {
+				return err
+			}
+			if err := keepDisabled(btx, &model.Inbound{}, off); err != nil {
+				return err
+			}
+		}
+		if len(outbound) > 0 {
+			if err := btx.CreateInBatches(&outbound, backupBatchSize).Error; err != nil {
+				return err
+			}
+		}
+		if len(endpoint) > 0 {
+			if err := btx.CreateInBatches(&endpoint, backupBatchSize).Error; err != nil {
+				return err
+			}
+		}
+		if len(managedRoutes) > 0 {
+			if err := btx.CreateInBatches(&managedRoutes, backupBatchSize).Error; err != nil {
+				return err
+			}
+		}
+		if len(services) > 0 {
+			if err := btx.CreateInBatches(&services, backupBatchSize).Error; err != nil {
+				return err
+			}
+		}
+		if len(users) > 0 {
+			if err := btx.CreateInBatches(&users, backupBatchSize).Error; err != nil {
+				return err
+			}
+		}
+		if len(passkeys) > 0 {
+			if err := btx.CreateInBatches(&passkeys, backupBatchSize).Error; err != nil {
+				return err
+			}
+		}
+		if len(tokens) > 0 {
+			if err := btx.CreateInBatches(&tokens, backupBatchSize).Error; err != nil {
+				return err
+			}
+		}
+		if len(clients) > 0 {
+			if err := btx.CreateInBatches(&clients, backupBatchSize).Error; err != nil {
+				return err
+			}
+		}
+		if len(nodes) > 0 {
+			off := disabledIds(nodes, func(r model.Node) (uint, bool) { return r.Id, r.Enable })
+			if err := btx.CreateInBatches(&nodes, backupBatchSize).Error; err != nil {
+				return err
+			}
+			if err := keepDisabled(btx, &model.Node{}, off); err != nil {
+				return err
+			}
 		}
 		if len(stats) > 0 {
-			if err := backupDb.Save(stats).Error; err != nil {
-				return nil, err
+			if err := btx.CreateInBatches(&stats, backupBatchSize).Error; err != nil {
+				return err
 			}
-		}
-	}
-	if !exclude_changes {
-		if err := db.Model(&model.Changes{}).Scan(&changes).Error; err != nil {
-			return nil, err
 		}
 		if len(changes) > 0 {
-			if err := backupDb.Save(changes).Error; err != nil {
-				return nil, err
+			if err := btx.CreateInBatches(&changes, backupBatchSize).Error; err != nil {
+				return err
 			}
 		}
-	}
-
-	// auto-https (ported from shenaba/2s-ui): manual certificate registrations
-	if err := backupCertTables(db, backupDb); err != nil {
+		return writeCertTables(btx, certs)
+	})
+	if err != nil {
 		return nil, err
 	}
 
@@ -222,8 +257,9 @@ func GetDb(exclude string) ([]byte, error) {
 		return nil, err
 	}
 
-	bdb, _ := backupDb.DB()
-	bdb.Close()
+	if bdb, err := backupDb.DB(); err == nil {
+		_ = bdb.Close()
+	}
 
 	// Open the file for reading
 	file, err := os.Open(dbPath)
@@ -295,35 +331,44 @@ func ImportDB(file multipart.File) error {
 	if err := removeSQLiteSidecars(fallbackPath); err != nil {
 		return common.NewErrorf("Error removing existing fallback db files: %v", err)
 	}
-	if db != nil {
-		if err := db.Exec("PRAGMA wal_checkpoint(TRUNCATE)").Error; err != nil {
-			return common.NewErrorf("Error checkpointing current db: %v", err)
+
+	swapErr := func() error {
+		dbMu.Lock()
+		defer dbMu.Unlock()
+
+		if db != nil {
+			if err := db.Exec("PRAGMA wal_checkpoint(TRUNCATE)").Error; err != nil {
+				return common.NewErrorf("Error checkpointing current db: %v", err)
+			}
 		}
-	}
-	if err := closeCurrentDatabase(); err != nil {
-		_ = InitDB(dbPath)
-		return common.NewErrorf("Error closing current db: %v", err)
-	}
-	if err := removeSQLiteSidecars(dbPath); err != nil {
-		_ = InitDB(dbPath)
-		return common.NewErrorf("Error removing current db sidecar files: %v", err)
-	}
+		if err := closeCurrentDatabase(); err != nil {
+			_ = initDBLocked(dbPath)
+			return common.NewErrorf("Error closing current db: %v", err)
+		}
+		db = nil
+		if err := removeSQLiteSidecars(dbPath); err != nil {
+			_ = initDBLocked(dbPath)
+			return common.NewErrorf("Error removing current db sidecar files: %v", err)
+		}
 
-	err = os.Rename(dbPath, fallbackPath)
-	if err != nil {
-		_ = InitDB(dbPath)
-		return common.NewErrorf("Error backing up temporary db file: %v", err)
-	}
-	err = os.Rename(tempPath, dbPath)
-	if err != nil {
-		return restoreDatabaseBackup(dbPath, fallbackPath, common.NewErrorf("Error moving db file: %v", err))
-	}
+		if err := os.Rename(dbPath, fallbackPath); err != nil {
+			_ = initDBLocked(dbPath)
+			return common.NewErrorf("Error backing up temporary db file: %v", err)
+		}
+		if err := os.Rename(tempPath, dbPath); err != nil {
+			return restoreDatabaseBackupLocked(dbPath, fallbackPath, common.NewErrorf("Error moving db file: %v", err))
+		}
 
-	if err = migration.MigrateDb(); err != nil {
-		return restoreDatabaseBackup(dbPath, fallbackPath, common.NewErrorf("Error migrating db: %v", err))
-	}
-	if err = InitDB(dbPath); err != nil {
-		return restoreDatabaseBackup(dbPath, fallbackPath, common.NewErrorf("Error opening imported db: %v", err))
+		if err := migration.MigrateDb(); err != nil {
+			return restoreDatabaseBackupLocked(dbPath, fallbackPath, common.NewErrorf("Error migrating db: %v", err))
+		}
+		if err := initDBLocked(dbPath); err != nil {
+			return restoreDatabaseBackupLocked(dbPath, fallbackPath, common.NewErrorf("Error opening imported db: %v", err))
+		}
+		return nil
+	}()
+	if swapErr != nil {
+		return swapErr
 	}
 	if err := os.Remove(fallbackPath); err != nil && !os.IsNotExist(err) {
 		logger.Warning("unable to remove database import backup: ", err)
@@ -391,14 +436,15 @@ func removeSQLiteSidecars(path string) error {
 	return nil
 }
 
-func restoreDatabaseBackup(dbPath, fallbackPath string, cause error) error {
+func restoreDatabaseBackupLocked(dbPath, fallbackPath string, cause error) error {
 	_ = closeCurrentDatabase()
+	db = nil
 	_ = os.Remove(dbPath)
 	_ = removeSQLiteSidecars(dbPath)
 	if err := os.Rename(fallbackPath, dbPath); err != nil {
 		return common.NewErrorf("%v; restoring the previous database failed: %v", cause, err)
 	}
-	if err := InitDB(dbPath); err != nil {
+	if err := initDBLocked(dbPath); err != nil {
 		return common.NewErrorf("%v; reopening the previous database failed: %v", cause, err)
 	}
 	return cause

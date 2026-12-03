@@ -1,8 +1,9 @@
-FROM alpine
-LABEL org.opencontainers.image.authors="alireza7@gmail.com"
-ENV TZ=Asia/Tehran
+FROM alpine:3.21
+LABEL org.opencontainers.image.source="https://github.com/SQMY-dor/s-ui-nexus"
+ENV TZ=UTC
 WORKDIR /app
 RUN set -ex && apk add --no-cache --upgrade bash tzdata ca-certificates nftables
 COPY docker_artifacts/s-ui-next-bin /app/sui
 COPY entrypoint.sh /app/
+RUN chmod +x /app/entrypoint.sh
 ENTRYPOINT [ "./entrypoint.sh" ]

@@ -1,7 +1,7 @@
 ---
 services:
   s-ui-next:
-    image: ghcr.io/felixbennettio/s-ui-next
+    image: ghcr.io/sqmy-dor/s-ui-nexus:latest
     container_name: s-ui-next
     hostname: "s-ui-next"
     volumes:

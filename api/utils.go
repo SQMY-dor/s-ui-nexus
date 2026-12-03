@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/felixbennettio/s-ui-next/database"
 	"github.com/felixbennettio/s-ui-next/logger"
 	"github.com/felixbennettio/s-ui-next/service"
 
@@ -18,13 +19,31 @@ type Msg struct {
 	Warning string      `json:"warning,omitempty"`
 }
 
+func isTrustedProxyPeer(c *gin.Context) bool {
+	peer := strings.Trim(directPeerIP(c), "[]")
+	ip := net.ParseIP(peer)
+	if ip == nil || !ip.IsLoopback() {
+		return false
+	}
+	if database.GetDB() == nil {
+		return false
+	}
+	settingService := service.SettingService{}
+	return settingService.WebBehindProxy()
+}
+
 func getRemoteIp(c *gin.Context) string {
-	value := c.GetHeader("X-Forwarded-For")
-	if value != "" {
-		for _, candidate := range strings.Split(value, ",") {
-			candidate = strings.TrimSpace(candidate)
-			if net.ParseIP(candidate) != nil {
-				return candidate
+	if isTrustedProxyPeer(c) {
+		if realIP := strings.TrimSpace(c.GetHeader("X-Real-IP")); net.ParseIP(realIP) != nil {
+			return realIP
+		}
+		if value := c.GetHeader("X-Forwarded-For"); value != "" {
+			parts := strings.Split(value, ",")
+			for i := len(parts) - 1; i >= 0; i-- {
+				candidate := strings.TrimSpace(parts[i])
+				if net.ParseIP(candidate) != nil {
+					return candidate
+				}
 			}
 		}
 	}
@@ -32,12 +51,13 @@ func getRemoteIp(c *gin.Context) string {
 }
 
 func getHostname(c *gin.Context) string {
-	host := c.Request.Host
-	if strings.Contains(host, ":") {
-		host, _, _ = net.SplitHostPort(c.Request.Host)
-		if strings.Contains(host, ":") {
-			host = "[" + host + "]"
-		}
+	host := strings.TrimSpace(c.Request.Host)
+	if parsedHost, _, err := net.SplitHostPort(host); err == nil {
+		host = parsedHost
+	}
+	trimmed := strings.Trim(host, "[]")
+	if ip := net.ParseIP(trimmed); ip != nil && strings.Contains(trimmed, ":") {
+		return "[" + trimmed + "]"
 	}
 	return host
 }

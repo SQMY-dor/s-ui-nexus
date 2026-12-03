@@ -104,7 +104,19 @@ func v3Error(c *gin.Context, status int, err error) {
 	if status < 400 {
 		status = http.StatusBadRequest
 	}
-	c.JSON(status, apiV3Response{Success: false, Error: err.Error()})
+	message := "request failed"
+	if err != nil {
+		if trimmed := strings.TrimSpace(err.Error()); trimmed != "" {
+			message = trimmed
+		}
+	}
+	c.JSON(status, apiV3Response{Success: false, Error: message})
+}
+
+func (a *APIv3Handler) reloadTokens() {
+	if a.apiv2 != nil {
+		a.apiv2.ReloadTokens()
+	}
 }
 
 func queryInt(c *gin.Context, key string, fallback int) int {
@@ -121,6 +133,11 @@ func queryInt64(c *gin.Context, key string) int64 {
 }
 
 func (a *APIv3Handler) checkToken(c *gin.Context) {
+	if a.apiv2 == nil {
+		v3Error(c, http.StatusInternalServerError, common.NewError("token authentication unavailable"))
+		c.Abort()
+		return
+	}
 	username := a.apiv2.findUsername(c)
 	if username == "" {
 		v3Error(c, http.StatusUnauthorized, common.NewError("invalid or expired API token"))
@@ -196,7 +213,7 @@ func (a *APIv3Handler) login(c *gin.Context) {
 		v3Error(c, http.StatusInternalServerError, err)
 		return
 	}
-	a.apiv2.ReloadTokens()
+	a.reloadTokens()
 	logger.Audit(username, "mobile API login")
 	v3OK(c, gin.H{"token": token, "username": username, "expiryDays": body.ExpiryDays})
 }
@@ -207,7 +224,7 @@ func (a *APIv3Handler) logout(c *gin.Context) {
 		v3Error(c, http.StatusInternalServerError, err)
 		return
 	}
-	a.apiv2.ReloadTokens()
+	a.reloadTokens()
 	logger.Audit(username, "mobile API token revoked")
 	v3OK(c, gin.H{"revoked": true})
 }
@@ -257,6 +274,10 @@ func (a *APIv3Handler) totpEnable(c *gin.Context) {
 }
 
 func (a *APIv3Handler) totpDisable(c *gin.Context) {
+	if allowed, retryAfter := authActionAllowed(c, "totp-disable"); !allowed {
+		v3Error(c, http.StatusTooManyRequests, common.NewErrorf("too many attempts; try again in %s", retryAfter))
+		return
+	}
 	var body struct {
 		Password string `json:"password"`
 		Code     string `json:"code"`
@@ -654,7 +675,7 @@ func (a *APIv3Handler) changeCredentials(c *gin.Context) {
 		v3Error(c, http.StatusBadRequest, err)
 		return
 	}
-	a.apiv2.ReloadTokens()
+	a.reloadTokens()
 	logger.Audit(apiUsername(c), "changed administrator credentials for user id ", c.Param("id"))
 	v3OK(c, gin.H{"updated": true})
 }
@@ -686,7 +707,7 @@ func (a *APIv3Handler) addToken(c *gin.Context) {
 		v3Error(c, http.StatusInternalServerError, err)
 		return
 	}
-	a.apiv2.ReloadTokens()
+	a.reloadTokens()
 	v3OK(c, gin.H{"token": token})
 }
 
@@ -695,7 +716,7 @@ func (a *APIv3Handler) deleteToken(c *gin.Context) {
 		v3Error(c, http.StatusInternalServerError, err)
 		return
 	}
-	a.apiv2.ReloadTokens()
+	a.reloadTokens()
 	v3OK(c, gin.H{"deleted": true})
 }
 
@@ -730,7 +751,7 @@ func (a *APIv3Handler) importDatabase(c *gin.Context) {
 		v3Error(c, http.StatusBadRequest, err)
 		return
 	}
-	a.apiv2.ReloadTokens()
+	a.reloadTokens()
 	logger.Audit(apiUsername(c), "restored database backup")
 	v3OK(c, gin.H{"imported": true})
 }

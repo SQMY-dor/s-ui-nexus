@@ -85,7 +85,7 @@ func issueCert(c *gin.Context) {
 	// this domain; the form wins when it says so explicitly (unsaved switch).
 	behindProxy := false
 	if v := c.Request.FormValue("behindProxy"); v != "" {
-		behindProxy = v == "true"
+		behindProxy = formBool(c, "behindProxy")
 	} else {
 		webDomain, _ := settings.GetWebDomain()
 		subDomain, _ := settings.GetSubDomain()
@@ -145,7 +145,7 @@ func saveManualCert(c *gin.Context) {
 		return
 	}
 	if found && existing.Managed {
-		pureJsonMsg(c, false, fmt.Sprintf("%s 的证书已由 acme.sh 自动续期,无需手动登记", domain))
+		pureJsonMsg(c, false, fmt.Sprintf("certificate for %s is already managed by acme.sh", domain))
 		return
 	}
 	if err := certSvc.SaveManual(domain, certFile, keyFile); err != nil {
@@ -201,14 +201,16 @@ func readProxyForm(c *gin.Context, prefix string) proxyForm {
 		return v
 	}
 
-	f := proxyForm{enabled: get("Nginx") == "true"}
-	if get("DomainSet") == "true" {
+	f := proxyForm{enabled: formBool(c, prefix+"Nginx")}
+	if formBool(c, prefix+"DomainSet") {
 		f.domain = get("Domain")
 	} else if f.domain = get("Domain"); f.domain == "" {
 		f.domain = pick(s.GetWebDomain, s.GetSubDomain)
 	}
-	if v := get("Port"); v != "" {
-		f.port, _ = strconv.Atoi(v)
+	if v := strings.TrimSpace(get("Port")); v != "" {
+		if parsedPort, err := strconv.Atoi(v); err == nil && parsedPort > 0 && parsedPort <= 65535 {
+			f.port = parsedPort
+		}
 	}
 	if f.port <= 0 {
 		if web {
@@ -220,12 +222,12 @@ func readProxyForm(c *gin.Context, prefix string) proxyForm {
 	if f.path = get("Path"); f.path == "" {
 		f.path = pick(s.GetWebPath, s.GetSubPath)
 	}
-	if get("ListenSet") == "true" {
+	if formBool(c, prefix+"ListenSet") {
 		f.listen = get("Listen")
 	} else {
 		f.listen = pick(s.GetListen, s.GetSubListen)
 	}
-	if get("CertSet") == "true" {
+	if formBool(c, prefix+"CertSet") {
 		f.cert = get("CertFile")
 		f.key = get("KeyFile")
 	} else {

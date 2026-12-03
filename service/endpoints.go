@@ -84,7 +84,10 @@ func (s *EndpointService) Save(tx *gorm.DB, act string, data json.RawMessage) er
 				Id uint `json:"id"`
 			}
 			_ = json.Unmarshal(data, &idHolder)
-			if err = tx.First(oldEndpoint, idHolder.Id).Error; err != nil {
+			if idHolder.Id == 0 {
+				return common.NewError("endpoint id is required")
+			}
+			if err = tx.Where("id = ?", idHolder.Id).First(oldEndpoint).Error; err != nil {
 				return err
 			}
 			data, err = mergeWireGuardSecrets(data, oldEndpoint)
@@ -104,6 +107,9 @@ func (s *EndpointService) Save(tx *gorm.DB, act string, data json.RawMessage) er
 		err = endpoint.UnmarshalJSON(data)
 		if err != nil {
 			return err
+		}
+		if act == "new" {
+			endpoint.Id = 0
 		}
 		endpoint.Tag = strings.TrimSpace(endpoint.Tag)
 		if err = ensureEgressTagAvailable(tx, "endpoint", endpoint.Id, endpoint.Tag); err != nil {

@@ -114,32 +114,50 @@ func (s *InboundService) FromIds(ids []uint) ([]*model.Inbound, error) {
 }
 
 func (s *InboundService) Save(tx *gorm.DB, act string, data json.RawMessage, initUserIds string, hostname string) error {
+	postCommit, err := s.saveWithApply(tx, act, data, initUserIds, hostname, true)
+	if err != nil {
+		return err
+	}
+	if postCommit != nil {
+		return postCommit()
+	}
+	return nil
+}
+
+func (s *InboundService) saveWithApply(tx *gorm.DB, act string, data json.RawMessage, initUserIds string, hostname string, apply bool) (func() error, error) {
 	var err error
+	var postCommit func() error
 
 	switch act {
 	case "new", "edit":
 		var inbound model.Inbound
 		err = inbound.UnmarshalJSON(data)
 		if err != nil {
-			return err
+			return nil, err
+		}
+		if act == "new" {
+			inbound.Id = 0
+		}
+		if act == "edit" && inbound.Id == 0 {
+			return nil, common.NewError("inbound id is required")
 		}
 		// Cluster replicas are read-only on this panel (edit them on their
 		// node; reconciliation refreshes the copy). Rejecting here also stops
 		// an edit without node_id from silently flipping a replica into a
 		// local inbound, which would feed a foreign port to the local core.
 		if inbound.NodeId != nil {
-			return common.NewError("inbound belongs to a cluster node: manage it on the node panel")
+			return nil, common.NewError("inbound belongs to a cluster node: manage it on the node panel")
 		}
 		if inbound.TlsId == 0 && len(inbound.InlineTls) > 0 {
 			err = attachInlineTls(tx, &inbound, act)
 			if err != nil {
-				return err
+				return nil, err
 			}
 		}
 		if inbound.TlsId > 0 {
 			err = tx.Model(model.Tls{}).Where("id = ?", inbound.TlsId).Find(&inbound.Tls).Error
 			if err != nil {
-				return err
+				return nil, err
 			}
 		}
 		var oldTag string
@@ -149,12 +167,12 @@ func (s *InboundService) Save(tx *gorm.DB, act string, data json.RawMessage, ini
 		if act == "edit" {
 			var old model.Inbound
 			err = tx.Model(model.Inbound{}).Select("tag", "node_id", "enable", "volume", "up", "down").
-				Where("id = ?", inbound.Id).Find(&old).Error
+				Where("id = ?", inbound.Id).First(&old).Error
 			if err != nil {
-				return err
+				return nil, err
 			}
 			if old.NodeId != nil {
-				return common.NewError("inbound belongs to a cluster node: manage it on the node panel")
+				return nil, common.NewError("inbound belongs to a cluster node: manage it on the node panel")
 			}
 			oldTag = old.Tag
 			oldRunning = old.Enable
@@ -167,60 +185,39 @@ func (s *InboundService) Save(tx *gorm.DB, act string, data json.RawMessage, ini
 			}
 			err = keepInboundCap(&inbound, &old)
 			if err != nil {
-				return err
+				return nil, err
 			}
 		}
 		err = checkInboundDetour(tx, &inbound, oldTag)
 		if err != nil {
-			return err
+			return nil, err
 		}
 
-		if corePtr.IsRunning() {
-			if act == "edit" && oldRunning {
-				err = corePtr.RemoveInbound(oldTag)
-				if err != nil && err != os.ErrInvalid {
-					return err
-				}
-				// Switched off: closing the listener leaves the connections
-				// it accepted open.
-				if !inbound.Enable {
-					if box := corePtr.GetInstance(); box != nil {
-						box.ConnTracker().CloseConnByInbound(oldTag)
-					}
-				}
+		var inboundConfig []byte
+		if apply && corePtr != nil && corePtr.IsRunning() && inbound.Enable {
+			inboundConfig, err = inbound.MarshalJSON()
+			if err != nil {
+				return nil, err
 			}
-
-			if inbound.Enable {
-				inboundConfig, err := inbound.MarshalJSON()
-				if err != nil {
-					return err
-				}
-
-				if act == "edit" {
-					inboundConfig, err = s.addUsers(tx, inboundConfig, inbound.Id, inbound.Type)
-				} else {
-					inboundConfig, err = s.initUsers(tx, inboundConfig, initUserIds, inbound.Type)
-				}
-				if err != nil {
-					return err
-				}
-
-				err = corePtr.AddInbound(inboundConfig)
-				if err != nil {
-					return err
-				}
+			if act == "edit" {
+				inboundConfig, err = s.addUsers(tx, inboundConfig, inbound.Id, inbound.Type)
+			} else {
+				inboundConfig, err = s.initUsers(tx, inboundConfig, initUserIds, inbound.Type)
+			}
+			if err != nil {
+				return nil, err
 			}
 		}
 
 		err = util.FillOutJson(&inbound, hostname)
 		if err != nil {
-			return err
+			return nil, err
 		}
 
 		// The counters are the stats flush's alone (see model.Inbound).
 		err = tx.Omit("up", "down").Save(&inbound).Error
 		if err != nil {
-			return err
+			return nil, err
 		}
 		switch act {
 		case "new":
@@ -229,43 +226,76 @@ func (s *InboundService) Save(tx *gorm.DB, act string, data json.RawMessage, ini
 			err = s.ClientService.UpdateLinksByInboundChange(tx, &[]model.Inbound{inbound}, hostname, oldTag)
 		}
 		if err != nil {
-			return err
+			return nil, err
+		}
+
+		if apply && corePtr != nil && corePtr.IsRunning() {
+			enable := inbound.Enable
+			cfgCopy := inboundConfig
+			postCommit = func() error {
+				if corePtr == nil || !corePtr.IsRunning() {
+					return nil
+				}
+				if act == "edit" && oldRunning {
+					if remErr := corePtr.RemoveInbound(oldTag); remErr != nil && remErr != os.ErrInvalid {
+						return remErr
+					}
+					// Switched off: closing the listener leaves the connections
+					// it accepted open.
+					if !enable {
+						if box := corePtr.GetInstance(); box != nil {
+							box.ConnTracker().CloseConnByInbound(oldTag)
+						}
+					}
+				}
+				if enable && len(cfgCopy) > 0 {
+					if addErr := corePtr.AddInbound(cfgCopy); addErr != nil {
+						return addErr
+					}
+				}
+				return nil
+			}
 		}
 	case "del":
 		var tag string
 		err = json.Unmarshal(data, &tag)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		var old model.Inbound
 		err = tx.Model(model.Inbound{}).Select("id", "node_id").Where("tag = ?", tag).Scan(&old).Error
 		if err != nil {
-			return err
-		}
-		// Deleting a cluster replica is the un-adopt path: DB-only, the
-		// inbound keeps running on its node and the next reconcile strips the
-		// pushed @cluster users from it.
-		if old.NodeId == nil && corePtr.IsRunning() {
-			err = corePtr.RemoveInbound(tag)
-			if err != nil && err != os.ErrInvalid {
-				return err
-			}
+			return nil, err
 		}
 		id := old.Id
 		err = s.ClientService.UpdateClientsOnInboundDelete(tx, id, tag)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		err = tx.Where("tag = ?", tag).Delete(model.Inbound{}).Error
 		if err != nil {
-			return err
+			return nil, err
+		}
+		// Deleting a cluster replica is the un-adopt path: DB-only, the
+		// inbound keeps running on its node and the next reconcile strips the
+		// pushed @cluster users from it.
+		if apply && old.NodeId == nil && corePtr != nil && corePtr.IsRunning() {
+			postCommit = func() error {
+				if corePtr == nil || !corePtr.IsRunning() {
+					return nil
+				}
+				if remErr := corePtr.RemoveInbound(tag); remErr != nil && remErr != os.ErrInvalid {
+					return remErr
+				}
+				return nil
+			}
 		}
 	case "resetTraffic":
-		return s.resetTraffic(tx, data, hostname)
+		return nil, s.resetTraffic(tx, data, hostname)
 	default:
-		return common.NewErrorf("unknown action: %s", act)
+		return nil, common.NewErrorf("unknown action: %s", act)
 	}
-	return nil
+	return postCommit, nil
 }
 
 func (s *InboundService) UpdateOutJsons(tx *gorm.DB, inboundIds []uint, hostname string) error {
@@ -446,7 +476,7 @@ func (s *InboundService) initUsers(db *gorm.DB, inboundJson []byte, clientIds st
 }
 
 func (s *InboundService) RestartInbounds(tx *gorm.DB, ids []uint) error {
-	if !corePtr.IsRunning() {
+	if corePtr == nil || !corePtr.IsRunning() {
 		return nil
 	}
 	var inbounds []*model.Inbound
@@ -462,7 +492,9 @@ func (s *InboundService) RestartInbounds(tx *gorm.DB, ids []uint) error {
 			return err
 		}
 		// Close all existing connections
-		corePtr.GetInstance().ConnTracker().CloseConnByInbound(inbound.Tag)
+		if box := corePtr.GetInstance(); box != nil {
+			box.ConnTracker().CloseConnByInbound(inbound.Tag)
+		}
 
 		inboundConfig, err := inbound.MarshalJSON()
 		if err != nil {

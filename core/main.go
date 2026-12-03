@@ -18,6 +18,7 @@ import (
 )
 
 var (
+	managerMu        sync.RWMutex
 	globalCtx        context.Context
 	inbound_manager  adapter.InboundManager
 	outbound_manager adapter.OutboundManager
@@ -33,16 +34,23 @@ type Core struct {
 }
 
 func NewCore() *Core {
+	managerMu.Lock()
 	globalCtx = context.Background()
 	globalCtx = sb.Context(globalCtx, InboundRegistry(), OutboundRegistry(), EndpointRegistry(), DNSTransportRegistry(), ServiceRegistry())
+	managerMu.Unlock()
 	return &Core{}
 }
 
 func (c *Core) GetCtx() context.Context {
+	managerMu.RLock()
+	defer managerMu.RUnlock()
 	return globalCtx
 }
 
 func (c *Core) GetInstance() *Box {
+	if c == nil {
+		return nil
+	}
 	return c.instance.Load()
 }
 
@@ -52,15 +60,17 @@ func (c *Core) Start(sbConfig []byte) error {
 	if c.IsRunning() {
 		return nil
 	}
+	ctx := context.Background()
+	ctx = sb.Context(ctx, InboundRegistry(), OutboundRegistry(), EndpointRegistry(), DNSTransportRegistry(), ServiceRegistry())
 	var opt option.Options
-	err := opt.UnmarshalJSONContext(globalCtx, sbConfig)
+	err := opt.UnmarshalJSONContext(ctx, sbConfig)
 	if err != nil {
 		logger.Error("Unmarshal config err:", err.Error())
 		return err
 	}
 
 	instance, err := NewBox(Options{
-		Context: globalCtx,
+		Context: ctx,
 		Options: opt,
 	})
 	if err != nil {
@@ -72,14 +82,17 @@ func (c *Core) Start(sbConfig []byte) error {
 		_ = instance.Close()
 		return err
 	}
-	factory = instance.logFactory
 
-	globalCtx = service.ContextWith(globalCtx, c)
-	inbound_manager = service.FromContext[adapter.InboundManager](globalCtx)
-	outbound_manager = service.FromContext[adapter.OutboundManager](globalCtx)
-	service_manager = service.FromContext[adapter.ServiceManager](globalCtx)
-	endpoint_manager = service.FromContext[adapter.EndpointManager](globalCtx)
-	router = service.FromContext[adapter.Router](globalCtx)
+	ctx = service.ContextWith(ctx, c)
+	managerMu.Lock()
+	globalCtx = ctx
+	factory = instance.logFactory
+	inbound_manager = service.FromContext[adapter.InboundManager](ctx)
+	outbound_manager = service.FromContext[adapter.OutboundManager](ctx)
+	service_manager = service.FromContext[adapter.ServiceManager](ctx)
+	endpoint_manager = service.FromContext[adapter.EndpointManager](ctx)
+	router = service.FromContext[adapter.Router](ctx)
+	managerMu.Unlock()
 
 	c.instance.Store(instance)
 	return nil
@@ -103,9 +116,20 @@ func (c *Core) ValidateConfig(sbConfig []byte) error {
 }
 
 func (c *Core) Stop() error {
+	if c == nil {
+		return nil
+	}
 	c.lifecycle.Lock()
 	defer c.lifecycle.Unlock()
 	instance := c.instance.Swap(nil)
+	managerMu.Lock()
+	inbound_manager = nil
+	outbound_manager = nil
+	service_manager = nil
+	endpoint_manager = nil
+	router = nil
+	factory = nil
+	managerMu.Unlock()
 	if instance == nil {
 		return nil
 	}
@@ -113,5 +137,8 @@ func (c *Core) Stop() error {
 }
 
 func (c *Core) IsRunning() bool {
+	if c == nil {
+		return false
+	}
 	return c.instance.Load() != nil
 }

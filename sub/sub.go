@@ -46,6 +46,11 @@ func (s *Server) initRouter() (*gin.Engine, error) {
 	}
 
 	engine := gin.Default()
+	if s.SettingService.SubBehindProxy() {
+		_ = engine.SetTrustedProxies([]string{"127.0.0.1", "::1"})
+	} else {
+		_ = engine.SetTrustedProxies(nil)
+	}
 	engine.Use(func(c *gin.Context) {
 		c.Header("Cache-Control", "no-store")
 		c.Header("X-Content-Type-Options", "nosniff")
@@ -74,6 +79,9 @@ func (s *Server) initRouter() (*gin.Engine, error) {
 }
 
 func (s *Server) Start() (err error) {
+	if s.ctx == nil || s.ctx.Err() != nil {
+		s.ctx, s.cancel = context.WithCancel(context.Background())
+	}
 	//This is an anonymous function, no function name
 	defer func() {
 		if err != nil {
@@ -148,26 +156,36 @@ func (s *Server) Start() (err error) {
 
 func (s *Server) Stop() error {
 	network.ReleaseTLS("sub")
+	httpServer := s.httpServer
+	listener := s.listener
+	s.httpServer = nil
+	s.listener = nil
 	var err error
-	if s.httpServer != nil {
+	if httpServer != nil {
 		shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 30*time.Second)
-		err = s.httpServer.Shutdown(shutdownCtx)
+		err = httpServer.Shutdown(shutdownCtx)
 		cancelShutdown()
 		if err != nil {
-			s.cancel()
-			if s.listener != nil {
-				_ = s.listener.Close()
+			if s.cancel != nil {
+				s.cancel()
+			}
+			if listener != nil {
+				_ = listener.Close()
 			}
 			return err
 		}
-	} else if s.listener != nil {
-		err = s.listener.Close()
+	} else if listener != nil {
+		err = listener.Close()
 		if err != nil {
-			s.cancel()
+			if s.cancel != nil {
+				s.cancel()
+			}
 			return err
 		}
 	}
-	s.cancel()
+	if s.cancel != nil {
+		s.cancel()
+	}
 	return nil
 }
 

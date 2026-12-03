@@ -237,8 +237,9 @@ func (s *ConfigService) SaveWithApply(obj string, act string, data json.RawMessa
 	objs = []string{obj}
 	var changeTime int64
 	var previousRuntimeConfig *[]byte
+	var postCommit func() error
 	mayMutateRuntime := obj == "clients" || obj == "tls" || obj == "inbounds" || obj == "outbounds" || obj == "services"
-	if mayMutateRuntime && corePtr != nil && corePtr.IsRunning() {
+	if apply && mayMutateRuntime && corePtr != nil && corePtr.IsRunning() {
 		previousRuntimeConfig, err = s.GetConfig("")
 		if err != nil {
 			return nil, err
@@ -253,47 +254,63 @@ func (s *ConfigService) SaveWithApply(obj string, act string, data json.RawMessa
 	defer func() {
 		if err != nil {
 			_ = tx.Rollback().Error
-			if previousRuntimeConfig != nil {
-				if restoreErr := s.restartCoreWithRaw(*previousRuntimeConfig); restoreErr != nil {
-					err = common.NewErrorf("save failed: %v; restoring the previous runtime failed: %v", err, restoreErr)
-				}
-			}
 			return
 		}
 		if commitErr := tx.Commit().Error; commitErr != nil {
 			_ = tx.Rollback().Error
 			objs = nil
 			err = commitErr
-			if previousRuntimeConfig != nil {
-				if restoreErr := s.restartCoreWithRaw(*previousRuntimeConfig); restoreErr != nil {
-					err = common.NewErrorf("database commit failed: %v; restoring the previous runtime failed: %v", commitErr, restoreErr)
-				}
-			}
 			return
 		}
 		if changeTime > 0 {
 			LastUpdate.Store(changeTime)
 		}
-		if apply && corePtr != nil && !corePtr.IsRunning() {
-			if startErr := s.StartCore(); startErr != nil {
-				logger.Warning("saved configuration but failed to start sing-box: ", startErr)
+		if apply {
+			if postCommit != nil {
+				if applyErr := postCommit(); applyErr != nil {
+					objs = nil
+					if previousRuntimeConfig != nil {
+						if restoreErr := s.restartCoreWithRaw(*previousRuntimeConfig); restoreErr != nil {
+							err = common.NewErrorf("apply failed: %v; restoring the previous runtime failed: %v", applyErr, restoreErr)
+							return
+						}
+					}
+					err = applyErr
+					return
+				}
+			} else if mayMutateRuntime && corePtr != nil && !corePtr.IsRunning() {
+				if startErr := s.StartCore(); startErr != nil {
+					logger.Warning("saved configuration but failed to start sing-box: ", startErr)
+				}
 			}
 		}
 	}()
 
+	validatedStaged := false
 	switch obj {
 	case "clients":
 		var inboundIds []uint
 		inboundIds, err = s.ClientService.Save(tx, act, data, hostname)
 		if err == nil && len(inboundIds) > 0 {
 			objs = append(objs, "inbounds")
-			err = s.InboundService.RestartInbounds(tx, inboundIds)
-			if err != nil {
-				return nil, common.NewErrorf("failed to update users for inbounds: %v", err)
+			if apply {
+				inbIDs := append([]uint(nil), inboundIds...)
+				postCommit = func() error {
+					if restartErr := s.InboundService.RestartInbounds(database.GetDB(), inbIDs); restartErr != nil {
+						return common.NewErrorf("failed to update users for inbounds: %v", restartErr)
+					}
+					return nil
+				}
 			}
 		}
 	case "tls":
-		err = s.TlsService.Save(tx, act, data, hostname)
+		var tlsPostCommit func(*gorm.DB) error
+		tlsPostCommit, err = s.TlsService.saveWithApply(tx, act, data, hostname, apply)
+		if tlsPostCommit != nil {
+			postCommit = func() error {
+				return tlsPostCommit(database.GetDB())
+			}
+		}
 		objs = append(objs, "clients", "inbounds")
 	case "inbounds":
 		var oldTag, newTag string
@@ -314,7 +331,7 @@ func (s *ConfigService) SaveWithApply(obj string, act string, data json.RawMessa
 				return nil, err
 			}
 		}
-		err = s.InboundService.Save(tx, act, data, initUsers, hostname)
+		postCommit, err = s.InboundService.saveWithApply(tx, act, data, initUsers, hostname, apply)
 		objs = append(objs, "clients", "config", "endpoints")
 		if (act == "new" || act == "edit") && hasInlineTls(data) {
 			// The inline tls became a Tls record (issue #29).
@@ -323,21 +340,25 @@ func (s *ConfigService) SaveWithApply(obj string, act string, data json.RawMessa
 		if err == nil {
 			var referencesChanged bool
 			referencesChanged, err = renameInboundReferences(tx, oldTag, newTag)
-			if err == nil && referencesChanged && previousRuntimeConfig != nil {
+			if err == nil && referencesChanged && apply && previousRuntimeConfig != nil && corePtr != nil {
 				var staged *[]byte
 				staged, err = s.getConfigWithDB(tx, "")
 				if err == nil {
 					err = corePtr.ValidateConfig(*staged)
 				}
 				if err == nil {
-					err = s.restartCoreWithRaw(*staged)
+					validatedStaged = true
+					stagedBytes := *staged
+					postCommit = func() error {
+						return s.restartCoreWithRaw(stagedBytes)
+					}
 				}
 			}
 		}
 	case "outbounds":
-		err = s.OutboundService.Save(tx, act, data)
+		postCommit, err = s.OutboundService.saveWithApply(tx, act, data, apply)
 	case "services":
-		err = s.ServicesService.Save(tx, act, data)
+		postCommit, err = s.ServicesService.saveWithApply(tx, act, data, apply)
 	case "settings":
 		err = s.SettingService.Save(tx, data)
 	case "nodes":
@@ -354,6 +375,16 @@ func (s *ConfigService) SaveWithApply(obj string, act string, data json.RawMessa
 	}
 	if err != nil {
 		return nil, err
+	}
+	if apply && !validatedStaged && (obj == "inbounds" || obj == "outbounds" || obj == "services" || obj == "tls") && corePtr != nil && corePtr.IsRunning() {
+		var staged *[]byte
+		staged, err = s.getConfigWithDB(tx, "")
+		if err == nil {
+			err = corePtr.ValidateConfig(*staged)
+		}
+		if err != nil {
+			return nil, common.NewErrorf("sing-box configuration check failed: %v", err)
+		}
 	}
 
 	dt := time.Now().Unix()
@@ -406,25 +437,19 @@ func (s *ConfigService) saveConfigWithApply(act string, data json.RawMessage, lo
 		rollback()
 		return nil, err
 	}
+	if err = tx.Commit().Error; err != nil {
+		rollback()
+		return nil, err
+	}
+	LastUpdate.Store(dt)
 	if apply {
 		if err = s.restartCoreWithRaw(*stagedConfig); err != nil {
-			rollback()
 			if restoreErr := s.restoreRuntimeState(*oldConfig, wasRunning); restoreErr != nil {
 				return nil, common.NewErrorf("apply failed: %v; restoring the previous runtime also failed: %v", err, restoreErr)
 			}
 			return nil, common.NewErrorf("apply failed and the previous runtime state was restored: %v", err)
 		}
 	}
-	if err = tx.Commit().Error; err != nil {
-		rollback()
-		if apply {
-			if restoreErr := s.restoreRuntimeState(*oldConfig, wasRunning); restoreErr != nil {
-				return nil, common.NewErrorf("database commit failed: %v; restoring the previous runtime also failed: %v", err, restoreErr)
-			}
-		}
-		return nil, err
-	}
-	LastUpdate.Store(dt)
 	return []string{"config"}, nil
 }
 
@@ -439,11 +464,14 @@ func (s *ConfigService) restoreRuntimeState(config []byte, wasRunning bool) erro
 }
 
 func (s *ConfigService) saveEndpointWithApply(act string, data json.RawMessage, loginUser string, apply bool) ([]string, error) {
+	if corePtr == nil {
+		return nil, common.NewError("sing-box core is not initialized")
+	}
 	oldConfig, oldConfigErr := s.GetConfig("")
 	if oldConfigErr != nil {
 		return nil, oldConfigErr
 	}
-	wasRunning := corePtr != nil && corePtr.IsRunning()
+	wasRunning := corePtr.IsRunning()
 	tx := database.GetDB().Begin()
 	if tx.Error != nil {
 		return nil, tx.Error
@@ -462,29 +490,26 @@ func (s *ConfigService) saveEndpointWithApply(act string, data json.RawMessage, 
 		rollback()
 		return nil, common.NewErrorf("sing-box configuration check failed: %v", err)
 	}
+	dt := time.Now().Unix()
 	if err = tx.Create(&model.Changes{
-		DateTime: time.Now().Unix(), Actor: loginUser, Key: "endpoints", Action: act, Obj: redactChangeData(data),
+		DateTime: dt, Actor: loginUser, Key: "endpoints", Action: act, Obj: redactChangeData(data),
 	}).Error; err != nil {
 		rollback()
 		return nil, err
 	}
+	if err = tx.Commit().Error; err != nil {
+		rollback()
+		return nil, err
+	}
+	LastUpdate.Store(dt)
 	if apply {
 		if err = s.restartCoreWithRaw(*stagedConfig); err != nil {
-			rollback()
 			if rollbackErr := s.restoreRuntimeState(*oldConfig, wasRunning); rollbackErr != nil {
 				return nil, common.NewErrorf("apply failed: %v; restoring the previous runtime also failed: %v", err, rollbackErr)
 			}
 			return nil, common.NewErrorf("apply failed and the previous runtime state was restored: %v", err)
 		}
 	}
-	if err = tx.Commit().Error; err != nil {
-		rollback()
-		if apply {
-			_ = s.restoreRuntimeState(*oldConfig, wasRunning)
-		}
-		return nil, err
-	}
-	LastUpdate.Store(time.Now().Unix())
 	return []string{"endpoints"}, nil
 }
 
@@ -499,7 +524,7 @@ func redactChangeData(data json.RawMessage) json.RawMessage {
 		case map[string]interface{}:
 			for key, child := range typed {
 				lower := strings.ToLower(key)
-				if strings.Contains(lower, "private_key") || strings.Contains(lower, "pre_shared_key") || strings.Contains(lower, "preshared") || strings.Contains(lower, "password") || strings.Contains(lower, "secret") || strings.Contains(lower, "token") {
+				if lower == "key" || lower == "uuid" || strings.Contains(lower, "private_key") || strings.Contains(lower, "pre_shared_key") || strings.Contains(lower, "preshared") || strings.Contains(lower, "password") || strings.Contains(lower, "secret") || strings.Contains(lower, "token") || strings.Contains(lower, "auth_str") || strings.Contains(lower, "auth_key") {
 					typed[key] = "[redacted]"
 					continue
 				}

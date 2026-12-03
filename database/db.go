@@ -3,8 +3,9 @@ package database
 import (
 	"encoding/json"
 	"os"
-	"path"
+	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/felixbennettio/s-ui-next/config"
@@ -16,7 +17,10 @@ import (
 	"gorm.io/gorm/logger"
 )
 
-var db *gorm.DB
+var (
+	dbMu sync.RWMutex
+	db   *gorm.DB
+)
 
 func initUser() error {
 	var count int64
@@ -25,12 +29,20 @@ func initUser() error {
 		return err
 	}
 	if count == 0 {
-		password, err := bcrypt.GenerateFromPassword([]byte("admin"), bcrypt.DefaultCost)
+		username := strings.TrimSpace(os.Getenv("SUI_ADMIN_USER"))
+		if username == "" {
+			username = "admin"
+		}
+		rawPassword := os.Getenv("SUI_ADMIN_PASS")
+		if rawPassword == "" {
+			rawPassword = "admin"
+		}
+		password, err := bcrypt.GenerateFromPassword([]byte(rawPassword), bcrypt.DefaultCost)
 		if err != nil {
 			return err
 		}
 		user := &model.User{
-			Username: "admin",
+			Username: username,
 			Password: string(password),
 		}
 		return db.Create(user).Error
@@ -39,8 +51,14 @@ func initUser() error {
 }
 
 func OpenDB(dbPath string) error {
-	dir := path.Dir(dbPath)
-	err := os.MkdirAll(dir, 0o1740)
+	dbMu.Lock()
+	defer dbMu.Unlock()
+	return openDBLocked(dbPath)
+}
+
+func openDBLocked(dbPath string) error {
+	dir := filepath.Dir(dbPath)
+	err := os.MkdirAll(dir, 0o750)
 	if err != nil {
 		return err
 	}
@@ -63,13 +81,13 @@ func OpenDB(dbPath string) error {
 	// _cache_size=-200 caps each connection's page cache at ~200 KiB
 	// (default is ~2 MiB), reducing memory amplification if a connection
 	// escapes the pool.
-	dsn := dbPath + sep + "_busy_timeout=10000&_journal_mode=WAL&_cache_size=-200"
-	db, err = gorm.Open(sqlite.Open(dsn), c)
+	dsn := dbPath + sep + "_busy_timeout=10000&_journal_mode=WAL&_cache_size=-200&_txlock=immediate"
+	openedDB, err := gorm.Open(sqlite.Open(dsn), c)
 	if err != nil {
 		return err
 	}
 
-	sqlDB, err := db.DB()
+	sqlDB, err := openedDB.DB()
 	if err != nil {
 		return err
 	}
@@ -79,24 +97,35 @@ func OpenDB(dbPath string) error {
 	sqlDB.SetConnMaxIdleTime(5 * time.Minute)
 
 	if config.IsDebug() {
-		db = db.Debug()
+		openedDB = openedDB.Debug()
 	}
+	db = openedDB
 	return nil
 }
 
 func InitDB(dbPath string) error {
-	err := OpenDB(dbPath)
+	dbMu.Lock()
+	defer dbMu.Unlock()
+	return initDBLocked(dbPath)
+}
+
+func initDBLocked(dbPath string) error {
+	err := openDBLocked(dbPath)
 	if err != nil {
 		return err
 	}
 
 	// Default Outbounds
 	if !db.Migrator().HasTable(&model.Outbound{}) {
-		db.Migrator().CreateTable(&model.Outbound{})
+		if err = db.Migrator().CreateTable(&model.Outbound{}); err != nil {
+			return err
+		}
 		defaultOutbound := []model.Outbound{
 			{Type: "direct", Tag: "direct", Options: json.RawMessage(`{}`)},
 		}
-		db.Create(&defaultOutbound)
+		if err = db.Create(&defaultOutbound).Error; err != nil {
+			return err
+		}
 	}
 
 	// Per-inbound traffic cap (ported from shenaba/2s-ui): decided before
@@ -142,6 +171,8 @@ func InitDB(dbPath string) error {
 }
 
 func GetDB() *gorm.DB {
+	dbMu.RLock()
+	defer dbMu.RUnlock()
 	return db
 }
 

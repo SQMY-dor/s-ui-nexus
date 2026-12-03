@@ -14,9 +14,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/felixbennettio/s-ui-next/database"
+	"github.com/felixbennettio/s-ui-next/database/model"
 	"github.com/felixbennettio/s-ui-next/logger"
 	"github.com/felixbennettio/s-ui-next/network"
 	"github.com/felixbennettio/s-ui-next/util/common"
+	"gorm.io/gorm"
 )
 
 const certExpiringWindow = 30 * 24 * time.Hour
@@ -70,9 +73,17 @@ func (c *CertService) decorate(list []CertInfo) {
 // certificate paths point at its files or into its managed directory.
 // Ported from 2s-ui's ApiService.DeleteCert guard.
 func (c *CertService) InUse(domain string, info CertInfo, found bool) []string {
-	all, err := c.settings.GetAllSetting()
+	inUse, err := c.inUseChecked(domain, info, found)
 	if err != nil {
 		return nil
+	}
+	return inUse
+}
+
+func (c *CertService) inUseChecked(domain string, info CertInfo, found bool) ([]string, error) {
+	all, err := c.settings.GetAllSetting()
+	if err != nil {
+		return nil, err
 	}
 	s := *all
 	managedDir := filepath.Clean(ManagedCertDir(domain)) + string(filepath.Separator)
@@ -98,7 +109,7 @@ func (c *CertService) InUse(domain string, info CertInfo, found bool) []string {
 	if strings.EqualFold(s["subDomain"], domain) || usesFiles(s["subCertFile"], s["subKeyFile"]) {
 		inUse = append(inUse, "sub")
 	}
-	return inUse
+	return inUse, nil
 }
 
 // Delete removes a certificate: acme.sh-managed ones stop renewing and lose
@@ -113,7 +124,11 @@ func (c *CertService) Delete(domain string) error {
 	if err != nil {
 		return err
 	}
-	if inUse := c.InUse(domain, info, found); len(inUse) > 0 {
+	inUse, err := c.inUseChecked(domain, info, found)
+	if err != nil {
+		return err
+	}
+	if len(inUse) > 0 {
 		names := make([]string, 0, len(inUse))
 		for _, n := range inUse {
 			names = append(names, map[string]string{"web": "面板", "sub": "订阅"}[n])
@@ -167,6 +182,9 @@ func (c *CertService) Apply(domain string, targets []string, setDomain, force bo
 	domain = strings.ToLower(strings.TrimSpace(domain))
 	if !validCertDomain(domain) {
 		return nil, common.NewErrorf("域名无效: %q", domain)
+	}
+	if setDomain && !validDomain(domain) {
+		return nil, common.NewErrorf("通配符域名 %q 不能设为面板/订阅访问域名(请改用具体子域名或取消勾选绑定域名)", domain)
 	}
 	if len(targets) == 0 {
 		return nil, common.NewError("请选择应用到面板(web)还是订阅(sub)")
@@ -247,10 +265,22 @@ func (c *CertService) Apply(domain string, targets []string, setDomain, force bo
 			return nil, common.NewErrorf("%s 热加载证书失败,未保存: %v", t, err)
 		}
 	}
-	for _, ch := range changes {
-		if err := c.settings.saveSetting(ch.key, ch.value); err != nil {
-			return nil, err
+	err = database.GetDB().Transaction(func(tx *gorm.DB) error {
+		for _, ch := range changes {
+			result := tx.Model(model.Setting{}).Where("key = ?", ch.key).Update("value", ch.value)
+			if result.Error != nil {
+				return result.Error
+			}
+			if result.RowsAffected == 0 {
+				if err := tx.Create(&model.Setting{Key: ch.key, Value: ch.value}).Error; err != nil {
+					return err
+				}
+			}
 		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	return res, nil
 }

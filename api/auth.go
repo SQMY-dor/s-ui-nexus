@@ -1,6 +1,7 @@
 package api
 
 import (
+	"crypto/subtle"
 	"net/http"
 	"strings"
 
@@ -8,6 +9,8 @@ import (
 	"github.com/felixbennettio/s-ui-next/util/common"
 	"github.com/gin-gonic/gin"
 )
+
+const oidcStateCookieName = "s-ui-oidc-state"
 
 func (a *ApiService) AuthMeta(c *gin.Context) {
 	jsonObj(c, a.AuthService.PublicAuthMethods(), nil)
@@ -23,7 +26,22 @@ func (a *ApiService) AuthCheck(c *gin.Context) {
 }
 
 func (a *ApiService) OIDCStart(c *gin.Context) {
+	if allowed, retryAfter := authActionAllowed(c, "oidc-start"); !allowed {
+		jsonMsg(c, "", common.NewErrorf("too many OIDC login attempts, retry in %s", retryAfter))
+		return
+	}
 	result, err := a.AuthService.BeginOIDC(c.Request.Context())
+	if err == nil && result != nil && result.State != "" {
+		http.SetCookie(c.Writer, &http.Cookie{
+			Name:     oidcStateCookieName,
+			Value:    result.State,
+			Path:     "/",
+			MaxAge:   600,
+			HttpOnly: true,
+			Secure:   requestIsHTTPS(c),
+			SameSite: http.SameSiteLaxMode,
+		})
+	}
 	jsonObj(c, result, err)
 }
 
@@ -32,7 +50,23 @@ func (a *ApiService) OIDCCallback(c *gin.Context) {
 		c.String(http.StatusBadRequest, "OIDC error: %s", providerError)
 		return
 	}
-	username, err := a.AuthService.FinishOIDC(c.Request.Context(), c.Query("state"), c.Query("code"))
+	state := c.Query("state")
+	cookieState, cookieErr := c.Cookie(oidcStateCookieName)
+	http.SetCookie(c.Writer, &http.Cookie{
+		Name:     oidcStateCookieName,
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		HttpOnly: true,
+		Secure:   requestIsHTTPS(c),
+		SameSite: http.SameSiteLaxMode,
+	})
+	if cookieErr != nil || state == "" || len(cookieState) != len(state) || subtle.ConstantTimeCompare([]byte(cookieState), []byte(state)) != 1 {
+		logger.Warning("OIDC login failed: state cookie mismatch")
+		c.String(http.StatusUnauthorized, "OIDC login failed")
+		return
+	}
+	username, err := a.AuthService.FinishOIDC(c.Request.Context(), state, c.Query("code"))
 	if err != nil {
 		logger.Warning("OIDC login failed: ", err)
 		c.String(http.StatusUnauthorized, "OIDC login failed")
@@ -68,6 +102,10 @@ func (a *ApiService) TOTPEnable(c *gin.Context) {
 }
 
 func (a *ApiService) TOTPDisable(c *gin.Context) {
+	if allowed, retryAfter := authActionAllowed(c, "totp-disable"); !allowed {
+		jsonMsg(c, "", common.NewErrorf("too many attempts, retry in %s", retryAfter))
+		return
+	}
 	err := a.UserService.DisableTOTP(GetLoginUser(c), c.Request.FormValue("password"), c.Request.FormValue("code"), getRemoteIp(c))
 	if err == nil {
 		logger.Audit(GetLoginUser(c), "disabled TOTP two-factor authentication")
@@ -93,6 +131,10 @@ func (a *ApiService) PasskeyRegistrationFinish(c *gin.Context) {
 }
 
 func (a *ApiService) PasskeyLoginBegin(c *gin.Context) {
+	if allowed, retryAfter := authActionAllowed(c, "passkey-login-begin"); !allowed {
+		jsonMsg(c, "", common.NewErrorf("too many passkey attempts, retry in %s", retryAfter))
+		return
+	}
 	username := strings.TrimSpace(c.Query("username"))
 	if username == "" {
 		username = strings.TrimSpace(c.Request.FormValue("username"))
@@ -102,6 +144,10 @@ func (a *ApiService) PasskeyLoginBegin(c *gin.Context) {
 }
 
 func (a *ApiService) PasskeyLoginFinish(c *gin.Context) {
+	if allowed, retryAfter := authActionAllowed(c, "passkey-login-finish"); !allowed {
+		jsonMsg(c, "", common.NewErrorf("too many passkey attempts, retry in %s", retryAfter))
+		return
+	}
 	sessionID := strings.TrimSpace(c.GetHeader("X-WebAuthn-Session"))
 	if sessionID == "" {
 		sessionID = c.Query("sessionId")

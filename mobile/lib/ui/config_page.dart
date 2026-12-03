@@ -62,7 +62,10 @@ class _ConfigPageState extends State<ConfigPage> with SingleTickerProviderStateM
   }
 
   Future<void> editConfigSection(String title, List<String> keys, {bool full = false}) async {
-    final section = <String, dynamic>{for (final key in keys) key: config[key]};
+    final section = <String, dynamic>{
+      for (final key in keys)
+        if (config.containsKey(key)) key: config[key],
+    };
     await showDialog<bool>(
       context: context,
       builder: (_) => VisualEditorDialog(
@@ -139,7 +142,10 @@ class _ConfigPageState extends State<ConfigPage> with SingleTickerProviderStateM
   }
 
   Widget _section(String title, List<String> keys, IconData icon, {bool full = false}) {
-    final value = <String, dynamic>{for (final key in keys) key: config[key]};
+    final value = <String, dynamic>{
+      for (final key in keys)
+        if (config.containsKey(key)) key: config[key],
+    };
     return ListView(
       padding: const EdgeInsets.all(12),
       children: [
@@ -165,7 +171,7 @@ class _ConfigPageState extends State<ConfigPage> with SingleTickerProviderStateM
       context.t('config.panelInterface'): ['webListen', 'webPort', 'webPath', 'webDomain', 'webCertFile', 'webKeyFile', 'webURI', 'sessionMaxAge', 'trafficAge', 'timeLocation'],
       context.t('config.subscriptionService'): ['subListen', 'subPort', 'subPath', 'subDomain', 'subCertFile', 'subKeyFile', 'subUpdates', 'subEncode', 'subShowInfo', 'subInfoUpload', 'subInfoDownload', 'subInfoTotal', 'subInfoExpire', 'subInfoRemaining', 'subURI'],
       context.t('config.subscriptionExtensions'): ['subJsonExt', 'subClashExt'],
-	  context.t('config.loginIdentity'): ['oidcEnabled', 'oidcIssuer', 'oidcClientId', 'oidcClientSecret', 'oidcRedirectUrl', 'oidcScopes', 'oidcUsernameClaim', 'oidcAllowedUsers', 'passkeyEnabled', 'passkeyRpId', 'passkeyOrigins'],
+      context.t('config.loginIdentity'): ['oidcEnabled', 'oidcIssuer', 'oidcClientId', 'oidcClientSecret', 'oidcRedirectUrl', 'oidcScopes', 'oidcUsernameClaim', 'oidcAllowedUsers', 'passkeyEnabled', 'passkeyRpId', 'passkeyOrigins'],
     };
     return ListView(
       padding: const EdgeInsets.all(12),

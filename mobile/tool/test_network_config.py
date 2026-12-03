@@ -1,10 +1,13 @@
+import os
 import plistlib
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
+from unittest import mock
 import xml.etree.ElementTree as ET
 
-from network_config import ANDROID, INTERNET, configure_android, configure_ios, verify_android, verify_ios
+from network_config import ANDROID, INTERNET, configure_android, configure_ios, verify_android, verify_apk, verify_ios
 
 
 class NetworkConfigTest(unittest.TestCase):
@@ -48,6 +51,29 @@ class NetworkConfigTest(unittest.TestCase):
             path.write_bytes(plistlib.dumps(data))
             with self.assertRaisesRegex(ValueError, "HTTP"):
                 verify_ios(path)
+
+    def test_verify_apk_discovers_versioned_cmdline_tools_and_reports_stderr(self):
+        with tempfile.TemporaryDirectory() as directory:
+            sdk = Path(directory) / "sdk"
+            analyzer = sdk / "cmdline-tools" / "12.0" / "bin" / "apkanalyzer"
+            analyzer.parent.mkdir(parents=True)
+            analyzer.write_text("#!/bin/sh\n", encoding="utf-8")
+            apk = Path(directory) / "app.apk"
+            apk.write_bytes(b"PK")
+            manifest = f'''<manifest xmlns:android="{ANDROID[1:-1]}">
+                <uses-permission android:name="{INTERNET}"/>
+                <application android:usesCleartextTraffic="true"/>
+            </manifest>'''
+            with mock.patch("network_config.shutil.which", return_value=None), \
+                 mock.patch.dict(os.environ, {"ANDROID_HOME": str(sdk)}, clear=False), \
+                 mock.patch("network_config.subprocess.run", return_value=subprocess.CompletedProcess([], 0, stdout=manifest, stderr="")) as run_mock:
+                verify_apk(apk)
+                self.assertEqual(run_mock.call_args[0][0][0], str(analyzer))
+
+            with mock.patch("network_config.shutil.which", return_value=str(analyzer)), \
+                 mock.patch("network_config.subprocess.run", return_value=subprocess.CompletedProcess([], 1, stdout="", stderr="corrupt apk")):
+                with self.assertRaisesRegex(RuntimeError, "corrupt apk"):
+                    verify_apk(apk)
 
 
 if __name__ == "__main__":

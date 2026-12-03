@@ -80,7 +80,13 @@ class _AnchoredSelectState<T> extends State<AnchoredSelect<T>> {
   void didUpdateWidget(covariant AnchoredSelect<T> oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (_isOpen && oldWidget.options != widget.options) {
-      _close();
+      final entry = _overlayEntry;
+      _overlayEntry = null;
+      if (entry != null) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (entry.mounted) entry.remove();
+        });
+      }
     }
   }
 

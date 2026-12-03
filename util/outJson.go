@@ -136,8 +136,12 @@ func addTls(out *map[string]interface{}, tls *model.Tls) {
 				echConfig = make(map[string]interface{})
 			}
 			echConfig["enabled"] = true
-			echConfig["pq_signature_schemes_enabled"] = ech["pq_signature_schemes_enabled"]
-			echConfig["dynamic_record_sizing_disabled"] = ech["dynamic_record_sizing_disabled"]
+			if v, exists := ech["pq_signature_schemes_enabled"]; exists && v != nil {
+				echConfig["pq_signature_schemes_enabled"] = v
+			}
+			if v, exists := ech["dynamic_record_sizing_disabled"]; exists && v != nil {
+				echConfig["dynamic_record_sizing_disabled"] = v
+			}
 			tlsConfig["ech"] = echConfig
 		}
 	}
@@ -169,12 +173,12 @@ func shadowsocksOut(out *map[string]interface{}, inbound map[string]interface{})
 func shadowTlsOut(out *map[string]interface{}, inbound map[string]interface{}) {
 	if version, ok := inbound["version"].(float64); ok && int(version) == 3 {
 		(*out)["version"] = 3
-	} else {
-		for key := range *out {
-			delete(*out, key)
-		}
+		(*out)["tls"] = map[string]interface{}{"enabled": true}
+		return
 	}
-	(*out)["tls"] = map[string]interface{}{"enabled": true}
+	for key := range *out {
+		delete(*out, key)
+	}
 }
 
 func hysteriaOut(out *map[string]interface{}, inbound map[string]interface{}) {

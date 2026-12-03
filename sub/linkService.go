@@ -19,6 +19,9 @@ type LinkService struct {
 }
 
 func (s *LinkService) GetLinks(linkJson *json.RawMessage, types string, clientInfo string) []string {
+	if linkJson == nil {
+		return nil
+	}
 	links := []Link{}
 	var result []string
 	err := json.Unmarshal(*linkJson, &links)
@@ -117,6 +120,18 @@ func (s *LinkService) addClientInfo(uri string, clientInfo string) string {
 		}
 		return "vmess://" + util.ByteToB64Str(result)
 	default:
-		return uri + clientInfo
+		u, err := url.Parse(uri)
+		if err != nil {
+			if strings.Contains(uri, "#") {
+				return uri + url.PathEscape(clientInfo)
+			}
+			return uri + "#" + url.PathEscape(strings.TrimSpace(clientInfo))
+		}
+		if u.Fragment != "" {
+			u.Fragment += clientInfo
+		} else {
+			u.Fragment = strings.TrimSpace(clientInfo)
+		}
+		return u.String()
 	}
 }

@@ -35,6 +35,7 @@ class _AnalyticsPageState extends State<AnalyticsPage> with SingleTickerProvider
   int upload = 0;
   int download = 0;
   String? error;
+  int _loadSeq = 0;
   final resolvingAddresses = <String>{};
   final resolvedAddresses = <String>{};
 
@@ -42,7 +43,12 @@ class _AnalyticsPageState extends State<AnalyticsPage> with SingleTickerProvider
   void initState() {
     super.initState();
     tabs = TabController(length: 4, initialIndex: widget.initialTab, vsync: this)..addListener(() {
-        if (!tabs.indexIsChanging) load();
+        if (!tabs.indexIsChanging) {
+          if (tabs.index == 1 && resource == 'destination') {
+            resource = 'user';
+          }
+          load();
+        }
       });
     load();
   }
@@ -56,7 +62,12 @@ class _AnalyticsPageState extends State<AnalyticsPage> with SingleTickerProvider
   }
 
   Future<void> load() async {
+    if (!mounted) return;
+    final seq = ++_loadSeq;
+    final tabIndex = tabs.index;
+    final effectiveResource = (tabIndex == 1 && resource == 'destination') ? 'user' : resource;
     setState(() {
+      if (effectiveResource != resource) resource = effectiveResource;
       loading = true;
       error = null;
       resolvingAddresses.clear();
@@ -67,13 +78,13 @@ class _AnalyticsPageState extends State<AnalyticsPage> with SingleTickerProvider
         'start': unixStartOfDay(start),
         'end': unixEndOfDay(end),
         'search': search.text.trim(),
-        'limit': tabs.index == 0 ? 500 : tabs.index == 1 ? 2000 : 1000,
+        'limit': tabIndex == 0 ? 500 : tabIndex == 1 ? 2000 : 1000,
       };
       final api = context.read<AppState>().api!;
-      if (tabs.index == 0) {
+      if (tabIndex == 0) {
         if (user.text.trim().isNotEmpty) query['user'] = user.text.trim();
         final result = Map<String, dynamic>.from(await api.get('analytics/usage', query: query) as Map);
-        if (mounted) {
+        if (mounted && seq == _loadSeq) {
           setState(() {
             usageItems = List<dynamic>.from(result['items'] as List? ?? const []);
             usageTotal = int.tryParse(result['total']?.toString() ?? '') ?? 0;
@@ -81,31 +92,31 @@ class _AnalyticsPageState extends State<AnalyticsPage> with SingleTickerProvider
             download = int.tryParse(result['download']?.toString() ?? '') ?? 0;
           });
         }
-      } else if (tabs.index == 3) {
+      } else if (tabIndex == 3) {
         query['level'] = level;
         query['user'] = user.text.trim();
         final result = Map<String, dynamic>.from(await api.get('logs', query: query) as Map);
-        if (mounted) {
+        if (mounted && seq == _loadSeq) {
           setState(() {
             logItems = List<dynamic>.from(result['items'] as List? ?? const []);
             logTotal = int.tryParse(result['total']?.toString() ?? '') ?? 0;
           });
         }
       } else {
-        query['resource'] = resource;
+        query['resource'] = effectiveResource;
         if (user.text.trim().isNotEmpty) query['tag'] = user.text.trim();
-        if (tabs.index == 1) {
+        if (tabIndex == 1) {
           final result = Map<String, dynamic>.from(await api.get('analytics/stats', query: query) as Map);
-          if (mounted) setState(() => statItems = List<dynamic>.from(result['items'] as List? ?? const []));
+          if (mounted && seq == _loadSeq) setState(() => statItems = List<dynamic>.from(result['items'] as List? ?? const []));
         } else {
           final result = Map<String, dynamic>.from(await api.get('analytics/connections', query: query) as Map);
-          if (mounted) setState(() => connectionData = result);
+          if (mounted && seq == _loadSeq) setState(() => connectionData = result);
         }
       }
     } catch (exception) {
-      if (mounted) setState(() => error = exception.toString());
+      if (mounted && seq == _loadSeq) setState(() => error = exception.toString());
     } finally {
-      if (mounted) setState(() => loading = false);
+      if (mounted && seq == _loadSeq) setState(() => loading = false);
     }
   }
 
@@ -169,7 +180,7 @@ class _AnalyticsPageState extends State<AnalyticsPage> with SingleTickerProvider
                           SelectOption('inbound', context.t('analytics.inbounds')),
                           SelectOption('outbound', context.t('analytics.outbounds')),
                           SelectOption('endpoint', context.t('analytics.nodes')),
-                          SelectOption('destination', context.t('analytics.destinations')),
+                          if (tabs.index != 1) SelectOption('destination', context.t('analytics.destinations')),
                           SelectOption('all', context.t('common.all')),
                         ],
                         onChanged: (value) {

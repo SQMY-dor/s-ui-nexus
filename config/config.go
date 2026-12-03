@@ -2,7 +2,6 @@ package config
 
 import (
 	_ "embed"
-	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -36,11 +35,13 @@ func GetLogLevel() LogLevel {
 	if IsDebug() {
 		return Debug
 	}
-	logLevel := os.Getenv("SUI_LOG_LEVEL")
-	if logLevel == "" {
+	logLevel := strings.ToLower(strings.TrimSpace(os.Getenv("SUI_LOG_LEVEL")))
+	switch LogLevel(logLevel) {
+	case Debug, Info, Warn, Error:
+		return LogLevel(logLevel)
+	default:
 		return Info
 	}
-	return LogLevel(logLevel)
 }
 
 func IsDebug() bool {
@@ -50,7 +51,11 @@ func IsDebug() bool {
 func GetDBFolderPath() string {
 	dbFolderPath := os.Getenv("SUI_DB_FOLDER")
 	if dbFolderPath == "" {
-		dir, err := filepath.Abs(filepath.Dir(os.Args[0]))
+		exePath, err := os.Executable()
+		if err != nil {
+			exePath = os.Args[0]
+		}
+		dir, err := filepath.Abs(filepath.Dir(exePath))
 		if err != nil {
 			// Cross-platform fallback path
 			if runtime.GOOS == "windows" {
@@ -65,11 +70,11 @@ func GetDBFolderPath() string {
 
 func GetDBPath() string {
 	dbFolder := GetDBFolderPath()
-	dbPath := fmt.Sprintf("%s/%s.db", dbFolder, GetName())
+	dbPath := filepath.Join(dbFolder, GetName()+".db")
 	if _, err := os.Stat(dbPath); err == nil {
 		return dbPath
 	}
-	legacyPath := fmt.Sprintf("%s/s-ui.db", dbFolder)
+	legacyPath := filepath.Join(dbFolder, "s-ui.db")
 	if GetName() != "s-ui" {
 		if _, err := os.Stat(legacyPath); err == nil {
 			return legacyPath

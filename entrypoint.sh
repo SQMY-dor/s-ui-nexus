@@ -1,4 +1,5 @@
 #!/bin/sh
+set -e
 
 DB_FOLDER="${SUI_DB_FOLDER:-/app/db}"
 DB_PATH="${DB_FOLDER}/s-ui-next.db"

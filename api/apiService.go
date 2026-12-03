@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/felixbennettio/s-ui-next/database"
@@ -276,6 +277,24 @@ func (a *ApiService) CheckChanges(c *gin.Context) {
 func (a *ApiService) GetKeypairs(c *gin.Context) {
 	kType := c.Query("k")
 	options := c.Query("o")
+	if c.Request.Method == http.MethodPost {
+		if kType == "" {
+			kType = c.PostForm("k")
+		}
+		if options == "" {
+			options = c.PostForm("o")
+		}
+		if kType == "" && strings.Contains(strings.ToLower(c.ContentType()), "json") {
+			var body struct {
+				K string `json:"k"`
+				O string `json:"o"`
+			}
+			if err := c.ShouldBindJSON(&body); err == nil {
+				kType = body.K
+				options = body.O
+			}
+		}
+	}
 	keypair := a.ServerService.GenKeypair(kType, options)
 	jsonObj(c, keypair, nil)
 }
@@ -287,9 +306,8 @@ func (a *ApiService) GetDb(c *gin.Context) {
 		jsonMsg(c, "", err)
 		return
 	}
-	c.Header("Content-Type", "application/octet-stream")
 	c.Header("Content-Disposition", "attachment; filename=s-ui-next_"+time.Now().Format("20060102-150405")+".db")
-	c.Writer.Write(db)
+	c.Data(http.StatusOK, "application/octet-stream", db)
 }
 
 func (a *ApiService) postActions(c *gin.Context) (string, json.RawMessage, error) {
@@ -337,12 +355,12 @@ func (a *ApiService) Login(c *gin.Context) {
 	}
 
 	err = SetLoginUser(c, loginUser, sessionMaxAge)
-	if err == nil {
-		logger.Info("user ", loginUser, " login success")
-	} else {
+	if err != nil {
 		logger.Warning("login failed: ", err)
+		jsonMsg(c, "", common.NewError("unable to create login session"))
+		return
 	}
-
+	logger.Info("user ", loginUser, " login success")
 	jsonMsg(c, "", nil)
 }
 
@@ -373,8 +391,13 @@ func (a *ApiService) Save(c *gin.Context, loginUser string, fanout bool) {
 	data := c.Request.FormValue("data")
 	initUsers := c.Request.FormValue("initUsers")
 	apply := true
-	if value := c.Request.FormValue("apply"); value != "" {
-		apply, _ = strconv.ParseBool(value)
+	if value := strings.TrimSpace(c.Request.FormValue("apply")); value != "" {
+		parsedApply, parseErr := strconv.ParseBool(value)
+		if parseErr != nil {
+			jsonMsg(c, "save", common.NewErrorf("invalid apply value %q: %v", value, parseErr))
+			return
+		}
+		apply = parsedApply
 	}
 	objs, err := a.ConfigService.SaveWithApply(obj, act, json.RawMessage(data), initUsers, loginUser, hostname, apply)
 	if err != nil {
@@ -409,7 +432,7 @@ func (a *ApiService) ExportWireGuard(c *gin.Context) {
 }
 
 func (a *ApiService) RestartApp(c *gin.Context) {
-	err := a.PanelService.RestartPanel(3)
+	err := a.PanelService.RestartPanel(3 * time.Second)
 	jsonMsg(c, "restartApp", err)
 }
 
@@ -499,9 +522,8 @@ func (a *ApiService) GetSingboxConfig(c *gin.Context) {
 		c.Writer.WriteString(err.Error())
 		return
 	}
-	c.Header("Content-Type", "application/json")
 	c.Header("Content-Disposition", "attachment; filename=config_"+time.Now().Format("20060102-150405")+".json")
-	c.Writer.Write(*rawConfig)
+	c.Data(http.StatusOK, "application/json", *rawConfig)
 }
 
 func (a *ApiService) GetCheckOutbound(c *gin.Context) {

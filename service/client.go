@@ -91,7 +91,22 @@ func (s *ClientService) EnsureClientSubIds(db *gorm.DB) error {
 func (s *ClientService) ensureClientSubId(tx *gorm.DB, client *model.Client) error {
 	client.SubId = strings.TrimSpace(client.SubId)
 	if client.SubId != "" {
-		return nil
+		var count int64
+		query := tx.Model(model.Client{}).Where("sub_id = ?", client.SubId)
+		if client.Id > 0 {
+			query = query.Where("id <> ?", client.Id)
+		}
+		if err := query.Count(&count).Error; err != nil {
+			return err
+		}
+		if count == 0 {
+			return nil
+		}
+		if client.Id > 0 {
+			return common.NewError("subscription id is already in use")
+		}
+		// A cloned/new client carrying an existing client's subId gets a fresh unique one.
+		client.SubId = ""
 	}
 	if client.Id > 0 {
 		var existing string
@@ -158,19 +173,22 @@ func (s *ClientService) Save(tx *gorm.DB, act string, data json.RawMessage, host
 		if err != nil {
 			return nil, err
 		}
-		if act == "edit" && client.Id != 0 {
-			// An edit that omits config or links keeps the stored values
-			// instead of wiping credentials or user-added external links.
-			var stored model.Client
-			if err = tx.Model(model.Client{}).Select("id", "config", "links").
-				Where("id = ?", client.Id).First(&stored).Error; err == nil {
-				if isEmptyJSON(client.Config) {
-					client.Config = stored.Config
-				}
-				if isEmptyJSON(client.Links) {
-					client.Links = stored.Links
-				}
+		if act == "new" {
+			client.Id = 0
+		}
+		if act == "edit" {
+			if client.Id == 0 {
+				return nil, common.NewError("client id is required")
 			}
+			var rawFields map[string]json.RawMessage
+			_ = json.Unmarshal(data, &rawFields)
+			// An edit that omits config, links, or reset/lifetime fields keeps the
+			// stored values instead of wiping credentials or counters.
+			var stored model.Client
+			if err = tx.Model(model.Client{}).Where("id = ?", client.Id).First(&stored).Error; err != nil {
+				return nil, err
+			}
+			preserveOmittedClientFields(&client, &stored, rawFields)
 		}
 		err = normalizeClientPayload(&client)
 		if err != nil {
@@ -209,9 +227,14 @@ func (s *ClientService) Save(tx *gorm.DB, act string, data json.RawMessage, host
 		if len(clients) == 0 {
 			return nil, common.NewError("bulk client list is empty")
 		}
+		seenSubIds := make(map[string]bool, len(clients))
 		for _, client := range clients {
 			if client == nil {
 				return nil, common.NewError("validation: bulk client list contains null")
+			}
+			client.Id = 0
+			if trimmed := strings.TrimSpace(client.SubId); trimmed != "" && seenSubIds[trimmed] {
+				client.SubId = ""
 			}
 			err = normalizeClientPayload(client)
 			if err != nil {
@@ -221,10 +244,18 @@ func (s *ClientService) Save(tx *gorm.DB, act string, data json.RawMessage, host
 			if err != nil {
 				return nil, err
 			}
-		}
-		err = json.Unmarshal(clients[0].Inbounds, &inboundIds)
-		if err != nil {
-			return nil, err
+			for seenSubIds[client.SubId] {
+				client.SubId, err = s.newClientSubId(tx)
+				if err != nil {
+					return nil, err
+				}
+			}
+			seenSubIds[client.SubId] = true
+			var clientInboundIds []uint
+			if err = json.Unmarshal(client.Inbounds, &clientInboundIds); err != nil {
+				return nil, err
+			}
+			inboundIds = common.UnionUintArray(inboundIds, clientInboundIds)
 		}
 		err = s.updateLinksWithFixedInbounds(tx, clients, hostname)
 		if err != nil {
@@ -243,19 +274,38 @@ func (s *ClientService) Save(tx *gorm.DB, act string, data json.RawMessage, host
 		if len(clients) == 0 {
 			return nil, common.NewError("bulk client list is empty")
 		}
-		for _, client := range clients {
+		var rawItems []map[string]json.RawMessage
+		_ = json.Unmarshal(data, &rawItems)
+		seenSubIds := make(map[string]uint, len(clients))
+		for index, client := range clients {
 			if client == nil {
 				return nil, common.NewError("validation: bulk client list contains null")
+			}
+			if client.Id == 0 {
+				return nil, common.NewError("client id is required")
+			}
+			var rawFields map[string]json.RawMessage
+			if index < len(rawItems) {
+				rawFields = rawItems[index]
+			}
+			var stored model.Client
+			if err = tx.Model(model.Client{}).Where("id = ?", client.Id).First(&stored).Error; err != nil {
+				return nil, err
+			}
+			preserveOmittedClientFields(client, &stored, rawFields)
+			if err = normalizeClientPayload(client); err != nil {
+				return nil, err
 			}
 			err = s.ensureClientSubId(tx, client)
 			if err != nil {
 				return nil, err
 			}
-			changedInboundIds, err := s.findInboundsChanges(tx, client, true)
-			if err != nil {
-				return nil, err
+			if owner, exists := seenSubIds[client.SubId]; exists && owner != client.Id {
+				return nil, common.NewError("subscription id is already in use")
 			}
-			if err = normalizeClientPayload(client); err != nil {
+			seenSubIds[client.SubId] = client.Id
+			changedInboundIds, err := s.findInboundsChanges(tx, client, false)
+			if err != nil {
 				return nil, err
 			}
 			if len(changedInboundIds) > 0 {
@@ -321,6 +371,44 @@ func (s *ClientService) Save(tx *gorm.DB, act string, data json.RawMessage, host
 	return inboundIds, nil
 }
 
+// preserveOmittedClientFields keeps stored credentials, links, and reset/lifetime
+// counters when a partial edit or bulk summary payload omits those keys.
+func preserveOmittedClientFields(client *model.Client, stored *model.Client, raw map[string]json.RawMessage) {
+	if isEmptyJSON(client.Config) {
+		client.Config = stored.Config
+	}
+	if isEmptyJSON(client.Links) {
+		client.Links = stored.Links
+	}
+	if client.SubId == "" {
+		client.SubId = stored.SubId
+	}
+	if raw == nil {
+		return
+	}
+	if _, ok := raw["inbounds"]; !ok {
+		client.Inbounds = stored.Inbounds
+	}
+	if _, ok := raw["delayStart"]; !ok {
+		client.DelayStart = stored.DelayStart
+	}
+	if _, ok := raw["autoReset"]; !ok {
+		client.AutoReset = stored.AutoReset
+	}
+	if _, ok := raw["resetDays"]; !ok {
+		client.ResetDays = stored.ResetDays
+	}
+	if _, ok := raw["nextReset"]; !ok {
+		client.NextReset = stored.NextReset
+	}
+	if _, ok := raw["totalUp"]; !ok {
+		client.TotalUp = stored.TotalUp
+	}
+	if _, ok := raw["totalDown"]; !ok {
+		client.TotalDown = stored.TotalDown
+	}
+}
+
 // isEmptyJSON reports whether a raw JSON field was omitted, empty or null.
 func isEmptyJSON(raw json.RawMessage) bool {
 	trimmed := bytes.TrimSpace(raw)
@@ -361,22 +449,30 @@ func normalizeClientPayload(client *model.Client) error {
 
 func (s *ClientService) updateLinksWithFixedInbounds(tx *gorm.DB, clients []*model.Client, hostname string) error {
 	var err error
-	var inbounds []model.Inbound
-	var inboundIds []uint
-
-	err = json.Unmarshal(clients[0].Inbounds, &inboundIds)
-	if err != nil {
-		return err
+	perClientInboundIds := make([][]uint, len(clients))
+	var allInboundIds []uint
+	for i, client := range clients {
+		var ids []uint
+		if err = json.Unmarshal(client.Inbounds, &ids); err != nil {
+			return err
+		}
+		perClientInboundIds[i] = ids
+		allInboundIds = common.UnionUintArray(allInboundIds, ids)
 	}
 
 	// Zero inbounds means removing local links only.
 	// node_id IS NULL: local links for cluster replicas would carry THIS
 	// panel's hostname; their real links are generated by the node sync as
 	// "[node] " external links (which the non-local pass below preserves).
-	if len(inboundIds) > 0 {
-		err = tx.Model(model.Inbound{}).Preload("Tls").Where("id in ? and type in ? and node_id IS NULL", inboundIds, util.InboundTypeWithLink).Find(&inbounds).Error
+	inboundById := map[uint]model.Inbound{}
+	if len(allInboundIds) > 0 {
+		var inbounds []model.Inbound
+		err = tx.Model(model.Inbound{}).Preload("Tls").Where("id in ? and type in ? and node_id IS NULL", allInboundIds, util.InboundTypeWithLink).Find(&inbounds).Error
 		if err != nil {
 			return err
+		}
+		for _, inb := range inbounds {
+			inboundById[inb.Id] = inb
 		}
 	}
 
@@ -390,17 +486,17 @@ func (s *ClientService) updateLinksWithFixedInbounds(tx *gorm.DB, clients []*mod
 	if err = tx.Model(model.Node{}).Pluck("name", &nodeNames).Error; err != nil {
 		return err
 	}
-	keptReplicaTags := map[string]bool{}
+	replicaTagById := map[uint]string{}
 	storedLinksById := map[uint]json.RawMessage{}
 	if len(nodeNames) > 0 {
-		if len(inboundIds) > 0 {
+		if len(allInboundIds) > 0 {
 			var replicas []model.Inbound
 			if err = tx.Model(model.Inbound{}).Select("id", "tag").
-				Where("id in ? and node_id IS NOT NULL", inboundIds).Find(&replicas).Error; err != nil {
+				Where("id in ? and node_id IS NOT NULL", allInboundIds).Find(&replicas).Error; err != nil {
 				return err
 			}
 			for _, r := range replicas {
-				keptReplicaTags[r.Tag] = true
+				replicaTagById[r.Id] = r.Tag
 			}
 		}
 		var ids []uint
@@ -434,14 +530,25 @@ func (s *ClientService) updateLinksWithFixedInbounds(tx *gorm.DB, clients []*mod
 		}
 
 		newClientLinks := []map[string]string{}
-		for _, inbound := range inbounds {
-			newLinks := inboundLinks(client.Config, &inbound, hostname)
-			for _, newLink := range newLinks {
-				newClientLinks = append(newClientLinks, map[string]string{
-					"remark": inbound.Tag,
-					"type":   "local",
-					"uri":    newLink,
-				})
+		keptReplicaTags := map[string]bool{}
+		seenInbound := map[uint]bool{}
+		for _, inbID := range perClientInboundIds[index] {
+			if seenInbound[inbID] {
+				continue
+			}
+			seenInbound[inbID] = true
+			if tag, ok := replicaTagById[inbID]; ok {
+				keptReplicaTags[tag] = true
+			}
+			if inbound, ok := inboundById[inbID]; ok {
+				newLinks := inboundLinks(client.Config, &inbound, hostname)
+				for _, newLink := range newLinks {
+					newClientLinks = append(newClientLinks, map[string]string{
+						"remark": inbound.Tag,
+						"type":   "local",
+						"uri":    newLink,
+					})
+				}
 			}
 		}
 
@@ -762,7 +869,7 @@ func (s *ClientService) DepleteClientsWithChange() (inboundIds []uint, changed b
 			Actor:    "DepleteJob",
 			Key:      "clients",
 			Action:   "disable",
-			Obj:      json.RawMessage("\"" + client.Name + "\""),
+			Obj:      json.RawMessage(mustJSON(client.Name)),
 		})
 	}
 
@@ -783,9 +890,9 @@ func (s *ClientService) DepleteClientsWithChange() (inboundIds []uint, changed b
 	changed = resetChanged || len(changes) > 0
 	if changed {
 		LastUpdate.Store(dt)
-	}
-	if checkpointErr := db.Exec("PRAGMA wal_checkpoint(FULL)").Error; checkpointErr != nil {
-		logger.Error("Error checkpointing WAL: ", checkpointErr.Error())
+		if checkpointErr := db.Exec("PRAGMA wal_checkpoint(PASSIVE)").Error; checkpointErr != nil {
+			logger.Error("Error checkpointing WAL: ", checkpointErr.Error())
+		}
 	}
 
 	return inboundIds, changed, nil
@@ -798,7 +905,7 @@ func (s *ClientService) ResetClients(tx *gorm.DB, dt int64) ([]uint, bool, error
 	var inboundIds []uint
 	// Set delay start without periodic reset
 	err = tx.Model(model.Client{}).
-		Where("enable = true AND delay_start = true AND auto_reset = false AND (Up + Down) > 0").Find(&resetClients).Error
+		Where("enable = true AND delay_start = true AND auto_reset = false AND reset_days > 0 AND (Up + Down) > 0").Find(&resetClients).Error
 	if err != nil {
 		return nil, false, err
 	}
@@ -810,14 +917,14 @@ func (s *ClientService) ResetClients(tx *gorm.DB, dt int64) ([]uint, bool, error
 			Actor:    "ResetJob",
 			Key:      "clients",
 			Action:   "reset",
-			Obj:      json.RawMessage("\"" + client.Name + "\""),
+			Obj:      json.RawMessage(mustJSON(client.Name)),
 		})
 	}
 	allClients = append(allClients, resetClients...)
 
 	// Set delay start with periodic reset
 	err = tx.Model(model.Client{}).
-		Where("enable = true AND delay_start = true AND auto_reset = true AND (Up + Down) > 0").Find(&resetClients).Error
+		Where("enable = true AND delay_start = true AND auto_reset = true AND reset_days > 0 AND (Up + Down) > 0").Find(&resetClients).Error
 	if err != nil {
 		return nil, false, err
 	}
@@ -829,14 +936,14 @@ func (s *ClientService) ResetClients(tx *gorm.DB, dt int64) ([]uint, bool, error
 			Actor:    "ResetJob",
 			Key:      "clients",
 			Action:   "reset",
-			Obj:      json.RawMessage("\"" + client.Name + "\""),
+			Obj:      json.RawMessage(mustJSON(client.Name)),
 		})
 	}
 	allClients = append(allClients, resetClients...)
 
 	// Set periodic reset
 	err = tx.Model(model.Client{}).
-		Where("delay_start = false AND auto_reset = true AND next_reset < ?", dt).Find(&resetClients).Error
+		Where("delay_start = false AND auto_reset = true AND reset_days > 0 AND next_reset > 0 AND next_reset < ? AND (expiry = 0 OR expiry > ?)", dt, dt).Find(&resetClients).Error
 	if err != nil {
 		return nil, false, err
 	}
@@ -849,9 +956,16 @@ func (s *ClientService) ResetClients(tx *gorm.DB, dt int64) ([]uint, bool, error
 		if !client.Enable {
 			client.Enable = true
 			var clientInboundIds []uint
-			json.Unmarshal(client.Inbounds, &clientInboundIds)
+			_ = json.Unmarshal(client.Inbounds, &clientInboundIds)
 			inboundIds = common.UnionUintArray(inboundIds, clientInboundIds)
 		}
+		changes = append(changes, model.Changes{
+			DateTime: dt,
+			Actor:    "ResetJob",
+			Key:      "clients",
+			Action:   "reset",
+			Obj:      json.RawMessage(mustJSON(client.Name)),
+		})
 	}
 	allClients = append(allClients, resetClients...)
 

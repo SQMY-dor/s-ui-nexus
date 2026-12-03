@@ -197,16 +197,46 @@ func validateSiteCIDR(value string, field string) (netip.Prefix, error) {
 	return prefix, nil
 }
 
+func validWireGuardEndpointHost(host string) bool {
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return false
+	}
+	trimmed := strings.Trim(host, "[]")
+	if trimmed == "" {
+		return false
+	}
+	if _, err := netip.ParseAddr(trimmed); err == nil {
+		return true
+	}
+	for i := 0; i < len(trimmed); i++ {
+		ch := trimmed[i]
+		if ch <= 0x20 || ch == 0x7f || ch == '=' || ch == '[' || ch == ']' || ch == ';' || ch == '#' || ch == '/' || ch == '\\' {
+			return false
+		}
+	}
+	return true
+}
+
+func validateWireGuardDNSList(entries []string, field string) error {
+	for _, entry := range entries {
+		if _, err := netip.ParseAddr(strings.TrimSpace(entry)); err != nil {
+			return common.NewErrorf("%s contains an invalid IP address: %s", field, entry)
+		}
+	}
+	return nil
+}
+
+func sanitizeWireGuardName(name string) string {
+	return strings.TrimSpace(strings.NewReplacer("\r", "", "\n", "").Replace(name))
+}
+
 func normalizeAndValidateWireGuard(data json.RawMessage) (json.RawMessage, error) {
 	var root map[string]interface{}
 	if err := json.Unmarshal(data, &root); err != nil {
 		return nil, err
 	}
 	if stringValue(root["type"]) != "wireguard" {
-		return data, nil
-	}
-	strict := intValue(root["wireguard_schema"]) >= 2
-	if !strict {
 		return data, nil
 	}
 	root["wireguard_schema"] = wireGuardSchemaVersion
@@ -272,12 +302,19 @@ func normalizeAndValidateWireGuard(data json.RawMessage) (json.RawMessage, error
 	)
 	root["client_export_enabled"] = clientExportEnabled
 	if clientExportEnabled {
-		if stringValue(root["advertised_endpoint_host"]) == "" {
+		if host := stringValue(root["advertised_endpoint_host"]); host == "" {
 			return nil, common.NewError("client endpoint host is required while client configuration export is enabled")
+		} else if !validWireGuardEndpointHost(host) {
+			return nil, common.NewError("client endpoint host contains invalid characters")
 		}
 		if intValue(root["advertised_endpoint_port"]) < 1 || intValue(root["advertised_endpoint_port"]) > 65535 {
 			return nil, common.NewError("client endpoint port must be between 1 and 65535 while client configuration export is enabled")
 		}
+	} else if host := stringValue(root["advertised_endpoint_host"]); host != "" && !validWireGuardEndpointHost(host) {
+		return nil, common.NewError("client endpoint host contains invalid characters")
+	}
+	if err := validateWireGuardDNSList(stringsValue(root["default_client_dns"]), "WireGuard default client DNS"); err != nil {
+		return nil, err
 	}
 	if _, exists := root["hub_peer_forwarding_enabled"]; !exists {
 		root["hub_peer_forwarding_enabled"] = boolValue(root["peer_to_peer_enabled"], false)
@@ -312,28 +349,45 @@ func normalizeAndValidateWireGuard(data json.RawMessage) (json.RawMessage, error
 			delete(peer, "address")
 			delete(peer, "port")
 		} else {
-			if stringValue(peer["static_remote_address"]) == "" || intValue(peer["static_remote_port"]) < 1 {
+			remoteAddr := stringValue(peer["static_remote_address"])
+			if remoteAddr == "" || intValue(peer["static_remote_port"]) < 1 {
 				return nil, common.NewErrorf("WireGuard peer %d requires a static remote address and port", index+1)
+			}
+			if !validWireGuardEndpointHost(remoteAddr) {
+				return nil, common.NewErrorf("WireGuard peer %d static remote address is invalid", index+1)
 			}
 		}
 		if intValue(peer["static_remote_port"]) > 65535 {
 			return nil, common.NewErrorf("WireGuard peer %d requires a static remote address and port", index+1)
 		}
-		if key := stringValue(peer["public_key"]); key == "" {
+		peerPublicKey := stringValue(peer["public_key"])
+		if peerPublicKey == "" {
 			return nil, common.NewErrorf("WireGuard peer %d public key is required", index+1)
-		} else if _, keyErr := wgtypes.ParseKey(key); keyErr != nil {
+		} else if _, keyErr := wgtypes.ParseKey(peerPublicKey); keyErr != nil {
 			return nil, common.NewErrorf("WireGuard peer %d has an invalid public key", index+1)
-		} else if key == localPublicKey {
+		} else if peerPublicKey == localPublicKey {
 			return nil, common.NewErrorf("WireGuard peer %d uses this endpoint's own public key", index+1)
-		} else if previous, exists := seenPeerKeys[key]; exists {
+		} else if previous, exists := seenPeerKeys[peerPublicKey]; exists {
 			return nil, common.NewErrorf("WireGuard peer %d duplicates the public key used by peer %d", index+1, previous+1)
 		} else {
-			seenPeerKeys[key] = index
+			seenPeerKeys[peerPublicKey] = index
+		}
+		if key := stringValue(peer["client_private_key"]); key != "" && !isRedactedSecret(key) {
+			clientKey, keyErr := wgtypes.ParseKey(key)
+			if keyErr != nil {
+				return nil, common.NewErrorf("WireGuard peer %d has an invalid client private key", index+1)
+			}
+			if clientKey.PublicKey().String() != peerPublicKey {
+				return nil, common.NewErrorf("WireGuard peer %d client private key does not match public key", index+1)
+			}
 		}
 		if key := stringValue(peer["pre_shared_key"]); key != "" && !isRedactedSecret(key) {
 			if _, keyErr := wgtypes.ParseKey(key); keyErr != nil {
 				return nil, common.NewErrorf("WireGuard peer %d has an invalid pre-shared key", index+1)
 			}
+		}
+		if err := validateWireGuardDNSList(stringsValue(peer["client_dns"]), fmt.Sprintf("WireGuard peer %d client DNS", index+1)); err != nil {
+			return nil, err
 		}
 
 		keyMode := stringValue(peer["peer_key_mode"])
@@ -666,7 +720,6 @@ func mergeWireGuardSecrets(data json.RawMessage, oldEndpoint *model.Endpoint) (j
 			legacySecrets[stringValue(key["public_key"])] = stringValue(key["private_key"])
 		}
 	}
-	oldPeers := listValue(oldRoot["peers"])
 	oldPeerByPublic := map[string]map[string]interface{}{}
 	for _, raw := range listValue(oldRoot["peers"]) {
 		peer := mapValue(raw)
@@ -677,15 +730,12 @@ func mergeWireGuardSecrets(data json.RawMessage, oldEndpoint *model.Endpoint) (j
 			oldPeerByPublic[stringValue(peer["public_key"])] = peer
 		}
 	}
-	for index, raw := range listValue(root["peers"]) {
+	for _, raw := range listValue(root["peers"]) {
 		peer := mapValue(raw)
 		if peer == nil {
 			continue
 		}
 		oldPeer := oldPeerByPublic[stringValue(peer["public_key"])]
-		if oldPeer == nil && index < len(oldPeers) {
-			oldPeer = mapValue(oldPeers[index])
-		}
 		if key := stringValue(peer["client_private_key"]); key == "" || isRedactedSecret(key) {
 			if secret := legacySecrets[stringValue(peer["public_key"])]; secret != "" {
 				peer["client_private_key"] = secret
@@ -818,6 +868,9 @@ func (s *EndpointService) ExportWireGuardPeer(tag string, peerIndex int) (*WireG
 	if clientPrivateKey == "" {
 		return nil, common.NewError("client private key is unavailable; generate a new key for this peer")
 	}
+	if _, err := wgtypes.ParseKey(clientPrivateKey); err != nil {
+		return nil, common.NewError("client private key is invalid")
+	}
 	if !boolValue(root["client_export_enabled"], stringValue(root["advertised_endpoint_host"]) != "") {
 		return nil, common.NewError("enable client configuration export before exporting this peer")
 	}
@@ -828,11 +881,13 @@ func (s *EndpointService) ExportWireGuardPeer(tag string, peerIndex int) (*WireG
 			return nil, common.NewError("WireGuard server public key is unavailable")
 		}
 		serverPublicKey = privateKey.PublicKey().String()
+	} else if _, err := wgtypes.ParseKey(serverPublicKey); err != nil {
+		return nil, common.NewError("WireGuard server public key is invalid")
 	}
 	host := stringValue(root["advertised_endpoint_host"])
 	port := intValue(root["advertised_endpoint_port"])
-	if host == "" || port < 1 || port > 65535 {
-		return nil, common.NewError("configure the client endpoint host and port before exporting")
+	if host == "" || !validWireGuardEndpointHost(host) || port < 1 || port > 65535 {
+		return nil, common.NewError("configure a valid client endpoint host and port before exporting")
 	}
 
 	include4 := boolValue(peer["include_ipv4"], true)
@@ -891,6 +946,9 @@ func (s *EndpointService) ExportWireGuardPeer(tag string, peerIndex int) (*WireG
 	if len(dns) == 0 {
 		dns = stringsValue(ext["dns"])
 	}
+	if err := validateWireGuardDNSList(dns, "WireGuard client DNS"); err != nil {
+		return nil, err
+	}
 	mtu := intValue(peer["client_mtu"])
 	if mtu == 0 {
 		mtu = intValue(root["default_client_mtu"])
@@ -900,7 +958,7 @@ func (s *EndpointService) ExportWireGuardPeer(tag string, peerIndex int) (*WireG
 		keepalive = intValue(root["default_client_keepalive"])
 	}
 
-	name := stringValue(peer["name"])
+	name := sanitizeWireGuardName(stringValue(peer["name"]))
 	if name == "" {
 		name = fmt.Sprintf("Peer %d", peerIndex+1)
 	}
@@ -915,6 +973,9 @@ func (s *EndpointService) ExportWireGuardPeer(tag string, peerIndex int) (*WireG
 	}
 	config.WriteString("\n[Peer]\nPublicKey = " + serverPublicKey + "\n")
 	if psk := stringValue(peer["pre_shared_key"]); psk != "" {
+		if _, err := wgtypes.ParseKey(psk); err != nil {
+			return nil, common.NewError("WireGuard peer pre-shared key is invalid")
+		}
 		config.WriteString("PresharedKey = " + psk + "\n")
 	}
 	config.WriteString("AllowedIPs = " + strings.Join(filteredAllowed, ", ") + "\n")

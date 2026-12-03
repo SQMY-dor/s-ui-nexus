@@ -30,6 +30,7 @@ import (
 // change on disk.
 type certReloader struct {
 	mu       sync.RWMutex
+	loadMu   sync.Mutex
 	certFile string
 	keyFile  string
 	cert     *tls.Certificate
@@ -63,6 +64,8 @@ func newCertReloader(certFile, keyFile string) (*certReloader, error) {
 
 // load reads the pair and, on success only, makes it the served one.
 func (r *certReloader) load(certFile, keyFile string) error {
+	r.loadMu.Lock()
+	defer r.loadMu.Unlock()
 	cs, errC := stampOf(certFile)
 	ks, errK := stampOf(keyFile)
 	cert, err := tls.LoadX509KeyPair(certFile, keyFile)

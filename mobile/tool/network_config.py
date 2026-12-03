@@ -57,20 +57,39 @@ def verify_ios(path):
         raise ValueError("iPhone app cannot connect to user-configured HTTP panels")
 
 
-def verify_apk(path):
+def _find_apkanalyzer():
     analyzer = shutil.which("apkanalyzer")
-    if not analyzer:
-        for variable in ("ANDROID_HOME", "ANDROID_SDK_ROOT"):
-            sdk = os.environ.get(variable)
-            if sdk:
-                candidate = Path(sdk) / "cmdline-tools/latest/bin/apkanalyzer"
-                if candidate.is_file():
-                    analyzer = str(candidate)
-                    break
+    if analyzer:
+        return analyzer
+    for variable in ("ANDROID_HOME", "ANDROID_SDK_ROOT"):
+        sdk = os.environ.get(variable)
+        if not sdk:
+            continue
+        sdk_path = Path(sdk)
+        candidates = [
+            sdk_path / "cmdline-tools" / "latest" / "bin" / "apkanalyzer",
+            sdk_path / "cmdline-tools" / "latest" / "bin" / "apkanalyzer.bat",
+            *sorted(sdk_path.glob("cmdline-tools/*/bin/apkanalyzer*"), reverse=True),
+        ]
+        for candidate in candidates:
+            if candidate.is_file():
+                return str(candidate)
+    return None
+
+
+def verify_apk(path):
+    analyzer = _find_apkanalyzer()
     if not analyzer:
         raise RuntimeError("apkanalyzer is required to inspect the packaged Android manifest")
-    manifest = subprocess.check_output([analyzer, "manifest", "print", str(path)], text=True)
-    verify_android(ET.fromstring(manifest))
+    completed = subprocess.run(
+        [analyzer, "manifest", "print", str(path)],
+        capture_output=True,
+        text=True,
+    )
+    if completed.returncode != 0:
+        detail = (completed.stderr or completed.stdout or "").strip()
+        raise RuntimeError(f"apkanalyzer failed ({completed.returncode}): {detail}")
+    verify_android(ET.fromstring(completed.stdout))
 
 
 if __name__ == "__main__":

@@ -24,7 +24,7 @@ on:
       - 's-ui-next.service'
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   NODE_VERSION: "25"
@@ -63,9 +63,24 @@ jobs:
           name: frontend-dist-${{ env.BUILD_VERSION }}
           path: frontend/dist/
 
+  test-backend:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7.0.1
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Run backend tests and vet
+        run: |
+          go vet ./...
+          go test ./...
+
   build-linux:
     name: build-${{ matrix.platform }}
-    needs: build-frontend
+    needs: [build-frontend, test-backend]
     strategy:
       fail-fast: false
       matrix:
@@ -201,15 +216,26 @@ jobs:
           path: ./s-ui-next-${{ env.BUILD_VERSION }}-linux-${{ matrix.platform }}.tar.gz
           retention-days: 30
 
-      - name: Upload to Release
+  publish-release:
+    needs: build-linux
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download Linux artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: s-ui-next-${{ env.BUILD_VERSION }}-linux-*
+          merge-multiple: true
+          path: release-assets
+
+      - name: Upload Linux assets to Release
         uses: svenstaro/upload-release-action@v2
-        if: |
-          (github.event_name == 'release' && github.event.action == 'published') ||
-          (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/'))
         with:
           repo_token: ${{ secrets.GITHUB_TOKEN }}
-          tag: ${{ github.event_name == 'release' && github.event.release.tag_name || github.ref_name }}
-          file: s-ui-next-${{ env.BUILD_VERSION }}-linux-${{ matrix.platform }}.tar.gz
-          asset_name: s-ui-next-${{ env.BUILD_VERSION }}-linux-${{ matrix.platform }}.tar.gz
+          tag: ${{ github.ref_name }}
+          file: release-assets/*.tar.gz
+          file_glob: true
           prerelease: false
           overwrite: true

@@ -1,6 +1,9 @@
 package model
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"errors"
+)
 
 type Outbound struct {
 	Id      uint            `json:"id" form:"id" gorm:"primaryKey;autoIncrement"`
@@ -23,7 +26,13 @@ func (o *Outbound) UnmarshalJSON(data []byte) error {
 	delete(raw, "id")
 	o.Type, _ = raw["type"].(string)
 	delete(raw, "type")
-	o.Tag = raw["tag"].(string)
+	if rawTag, exists := raw["tag"]; exists && rawTag != nil {
+		tag, ok := rawTag.(string)
+		if !ok {
+			return errors.New("outbound tag must be a string")
+		}
+		o.Tag = tag
+	}
 	delete(raw, "tag")
 
 	// Remaining fields

@@ -84,9 +84,14 @@ func (j *JsonService) GetJson(subId string, format string) (*string, []string, e
 	jsonConfig["outbounds"] = outbounds
 
 	// Add other objects from settings
-	j.addOthers(&jsonConfig)
+	if err = j.addOthers(&jsonConfig); err != nil {
+		return nil, nil, err
+	}
 
-	result, _ := json.MarshalIndent(jsonConfig, "", "  ")
+	result, err := json.MarshalIndent(jsonConfig, "", "  ")
+	if err != nil {
+		return nil, nil, err
+	}
 	resultStr := string(result)
 
 	updateInterval, _ := j.SettingService.GetSubUpdates()
@@ -116,10 +121,25 @@ func (j *JsonService) getData(subId string) (*model.Client, []*model.Inbound, er
 	return client, inbounds, nil
 }
 
+func cloneMapShallow(src map[string]interface{}) map[string]interface{} {
+	if src == nil {
+		return nil
+	}
+	dst := make(map[string]interface{}, len(src))
+	for k, v := range src {
+		if nested, ok := v.(map[string]interface{}); ok {
+			dst[k] = cloneMapShallow(nested)
+		} else {
+			dst[k] = v
+		}
+	}
+	return dst
+}
+
 func (j *JsonService) getOutbounds(clientConfig json.RawMessage, inbounds []*model.Inbound) (*[]map[string]interface{}, *[]string, error) {
-	var outbounds []map[string]interface{}
+	outbounds := make([]map[string]interface{}, 0)
 	var configs map[string]interface{}
-	var outTags []string
+	outTags := make([]string, 0)
 
 	err := json.Unmarshal(clientConfig, &configs)
 	if err != nil {
@@ -151,16 +171,21 @@ func (j *JsonService) getOutbounds(clientConfig json.RawMessage, inbounds []*mod
 			}
 			var pass string
 			if method == "2022-blake3-aes-128-gcm" {
-				pass, _ = configs["shadowsocks16"].(map[string]interface{})["password"].(string)
+				if ss16, ok := configs["shadowsocks16"].(map[string]interface{}); ok {
+					pass, _ = ss16["password"].(string)
+				}
 			} else {
-				pass, _ = configs["shadowsocks"].(map[string]interface{})["password"].(string)
+				if ss, ok := configs["shadowsocks"].(map[string]interface{}); ok {
+					pass, _ = ss["password"].(string)
+				}
 			}
 			userPass = append(userPass, pass)
 			outbound["password"] = strings.Join(userPass, ":")
 		} else { // Other protocols
 			config, _ := configs[protocol].(map[string]interface{})
+			hasTls := util.EffectiveTls(inData) != nil
 			for key, value := range config {
-				if key == "name" || key == "alterId" || (key == "flow" && inData.TlsId == 0) {
+				if key == "name" || key == "alterId" || (key == "flow" && !hasTls) {
 					continue
 				}
 				outbound[key] = value
@@ -188,24 +213,27 @@ func (j *JsonService) getOutbounds(clientConfig json.RawMessage, inbounds []*mod
 			}
 		} else {
 			for index, addr := range addrs {
-				// Copy original config
-				newOut := make(map[string]interface{}, len(outbound))
-				for key, value := range outbound {
-					newOut[key] = value
-				}
+				// Copy original config deeply so per-address overrides never bleed across addresses
+				newOut := cloneMapShallow(outbound)
 				// Change and push copied config
 				newOut["server"], _ = addr["server"].(string)
 				port, _ := addr["server_port"].(float64)
 				newOut["server_port"] = int(port)
 
-				// Override TLS
+				// Override TLS on an isolated copy
 				if addrTls, ok := addr["tls"].(map[string]interface{}); ok {
-					outTls, _ := newOut["tls"].(map[string]interface{})
-					if outTls == nil {
+					outTls := cloneMapShallow(nil)
+					if existingTls, ok := newOut["tls"].(map[string]interface{}); ok {
+						outTls = cloneMapShallow(existingTls)
+					} else {
 						outTls = make(map[string]interface{})
 					}
 					for key, value := range addrTls {
-						outTls[key] = value
+						if nested, ok := value.(map[string]interface{}); ok {
+							outTls[key] = cloneMapShallow(nested)
+						} else {
+							outTls[key] = value
+						}
 					}
 					newOut["tls"] = outTls
 				}
@@ -321,8 +349,17 @@ func (j *JsonService) addOthers(jsonConfig *map[string]interface{}) error {
 		rules := append(rules_start, settingRules...)
 		route["rules"] = append(rules, rules_end...)
 	}
-	if defaultDomainResolver, ok := othersJson["default_domain_resolver"].(string); ok {
-		route["default_domain_resolver"] = defaultDomainResolver
+	if defaultDomainResolver, ok := othersJson["default_domain_resolver"]; ok && defaultDomainResolver != nil {
+		switch typed := defaultDomainResolver.(type) {
+		case string:
+			if strings.TrimSpace(typed) != "" {
+				route["default_domain_resolver"] = typed
+			}
+		case map[string]interface{}:
+			if len(typed) > 0 {
+				route["default_domain_resolver"] = typed
+			}
+		}
 	}
 	(*jsonConfig)["route"] = route
 
@@ -330,12 +367,8 @@ func (j *JsonService) addOthers(jsonConfig *map[string]interface{}) error {
 }
 
 func (j *JsonService) pushMixed(outbounds *[]map[string]interface{}, outTags *[]string, out map[string]interface{}) {
-	socksOut := make(map[string]interface{}, 1)
-	httpOut := make(map[string]interface{}, 1)
-	for key, value := range out {
-		socksOut[key] = value
-		httpOut[key] = value
-	}
+	socksOut := cloneMapShallow(out)
+	httpOut := cloneMapShallow(out)
 	socksTag := fmt.Sprintf("%s-socks", out["tag"])
 	httpTag := fmt.Sprintf("%s-http", out["tag"])
 	socksOut["type"] = "socks"

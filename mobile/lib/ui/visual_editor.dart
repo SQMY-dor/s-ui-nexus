@@ -42,8 +42,26 @@ class _VisualEditorDialogState extends State<VisualEditorDialog> {
   _EditorMode mode = _EditorMode.visual;
   bool saving = false;
   bool copyingSecret = false;
+  int _revision = 0;
   final keyControllers = <String, TextEditingController>{};
+  final _retiredControllers = <TextEditingController>[];
   String? error;
+
+  void _resetFieldControllers() {
+    if (keyControllers.isNotEmpty) {
+      final retired = keyControllers.values.toList();
+      keyControllers.clear();
+      _retiredControllers.addAll(retired);
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        for (final controller in retired) {
+          if (_retiredControllers.remove(controller)) {
+            controller.dispose();
+          }
+        }
+      });
+    }
+    _revision += 1;
+  }
 
   @override
   void initState() {
@@ -60,6 +78,10 @@ class _VisualEditorDialogState extends State<VisualEditorDialog> {
     for (final controller in keyControllers.values) {
       controller.dispose();
     }
+    for (final controller in _retiredControllers) {
+      controller.dispose();
+    }
+    _retiredControllers.clear();
     super.dispose();
   }
 
@@ -68,6 +90,7 @@ class _VisualEditorDialogState extends State<VisualEditorDialog> {
     if (next == _EditorMode.visual) {
       try {
         value = jsonDecode(jsonController.text);
+        _resetFieldControllers();
         error = null;
       } catch (exception) {
         setState(() => error = context.tr('editor.jsonError', args: {'error': exception}));
@@ -320,6 +343,7 @@ class _VisualEditorDialogState extends State<VisualEditorDialog> {
                     setState(() {
                       if (parentPath.isEmpty && key == 'type' && value is Map) {
                         schema.applyRootType(value as Map<String, dynamic>, next);
+                        _resetFieldControllers();
                       } else {
                         parent[key] = schema.parseOption(fieldValue, next);
                       }
@@ -345,7 +369,7 @@ class _VisualEditorDialogState extends State<VisualEditorDialog> {
           children: [
             Expanded(
               child: TextFormField(
-                key: ValueKey('$path:${fieldValue.runtimeType}'),
+                key: ValueKey('$_revision:$path:${fieldValue.runtimeType}'),
                 initialValue: fieldValue?.toString() ?? '',
                 minLines: multiline ? 4 : 1,
                 maxLines: multiline ? 12 : 1,
@@ -392,7 +416,7 @@ class _VisualEditorDialogState extends State<VisualEditorDialog> {
           crossAxisAlignment: CrossAxisAlignment.center,
           children: [
             TextFormField(
-                key: ValueKey(path),
+                key: ValueKey('$_revision:$path'),
                 controller: controller,
                 obscureText: key != 'public_key',
                 autocorrect: false,
@@ -488,9 +512,9 @@ class _VisualEditorDialogState extends State<VisualEditorDialog> {
 
   Future<void> _generateWireGuardKeyPair(Map<dynamic, dynamic> parent, String key, String path, String current) async {
     final api = context.read<AppState>().api!;
-    final regenerateTitle = context.t('editor.regenerateKeyPair');
-    final regenerateMessage = context.t('editor.regenerateSecretMessage');
-    final invalidMessage = context.t('editor.keypairInvalid');
+    final regenerateTitle = context.tr('editor.regenerateKeyPair');
+    final regenerateMessage = context.tr('editor.regenerateSecretMessage');
+    final invalidMessage = context.tr('editor.keypairInvalid');
     if (current.isNotEmpty || boolValue(parent['client_private_key_set']) || boolValue(parent['private_key_set'])) {
       final accepted = await confirm(context, title: regenerateTitle, message: regenerateMessage);
       if (!accepted || !mounted) return;
@@ -524,9 +548,9 @@ class _VisualEditorDialogState extends State<VisualEditorDialog> {
 
   Future<void> _generateWireGuardPsk(Map<dynamic, dynamic> parent, String current) async {
     final api = context.read<AppState>().api!;
-    final regenerateTitle = context.t('editor.regeneratePsk');
-    final regenerateMessage = context.t('editor.regenerateSecretMessage');
-    final invalidMessage = context.t('editor.pskInvalid');
+    final regenerateTitle = context.tr('editor.regeneratePsk');
+    final regenerateMessage = context.tr('editor.regenerateSecretMessage');
+    final invalidMessage = context.tr('editor.pskInvalid');
     if (current.isNotEmpty || boolValue(parent['pre_shared_key_set'])) {
       final accepted = await confirm(context, title: regenerateTitle, message: regenerateMessage);
       if (!accepted || !mounted) return;
@@ -560,7 +584,7 @@ class _VisualEditorDialogState extends State<VisualEditorDialog> {
             children: [
               Expanded(
                 child: TextFormField(
-                  key: ValueKey('$path:${list.length}'),
+                  key: ValueKey('$_revision:$path:${list.length}'),
                   initialValue: current,
                   minLines: 2,
                   maxLines: 8,
@@ -590,6 +614,7 @@ class _VisualEditorDialogState extends State<VisualEditorDialog> {
         children: [
           for (var index = 0; index < list.length; index++)
             Card.outlined(
+              key: ValueKey('$_revision:$path[$index]'),
               child: Padding(
                 padding: const EdgeInsets.all(10),
                 child: Column(
@@ -599,12 +624,16 @@ class _VisualEditorDialogState extends State<VisualEditorDialog> {
                         Expanded(child: Text('${context.singularFieldLabel(key)} ${index + 1}', style: const TextStyle(fontWeight: FontWeight.w700))),
                         IconButton(
                           tooltip: context.t('editor.deleteItem'),
-                          onPressed: () => setState(() => list.removeAt(index)),
+                          onPressed: () => setState(() {
+                            list.removeAt(index);
+                            _resetFieldControllers();
+                          }),
                           icon: const Icon(Icons.delete_outline),
                         ),
                       ],
                     ),
                     if (list[index] is Map) ..._buildMap(_stringKeyMap(list[index] as Map)..also((map) => list[index] = map), '$path[$index]') else TextFormField(
+                      key: ValueKey('$_revision:$path[$index]:value'),
                       initialValue: list[index]?.toString() ?? '',
                       onChanged: (next) => list[index] = next,
                     ),
@@ -770,7 +799,21 @@ class VisualEditorSchema {
       key == 'auth_key' ||
       key == 'key';
   bool isMultiline(String path, String key) => key == 'certificate' || key == 'key' || key == 'private_key' || key.endsWith('Ext') || key == 'content';
-  bool isStringBoolean(String path, String key, dynamic value) => resource == 'settings' && const {'subEncode', 'subShowInfo'}.contains(key);
+  bool isStringBoolean(String path, String key, dynamic value) =>
+      resource == 'settings' &&
+      const {
+        'subEncode',
+        'subShowInfo',
+        'subInfoUpload',
+        'subInfoDownload',
+        'subInfoTotal',
+        'subInfoExpire',
+        'subInfoRemaining',
+        'oidcEnabled',
+        'passkeyEnabled',
+        'webNginx',
+        'subNginx',
+      }.contains(key);
   bool isStringNumber(String path, String key, dynamic value) => resource == 'settings' && const {'webPort', 'subPort', 'sessionMaxAge', 'trafficAge', 'subUpdates'}.contains(key);
   bool isHiddenField(String key) => const {
     'private_key_set',
@@ -1051,11 +1094,16 @@ class VisualEditorSchema {
     final uuid = _uuid();
     return {
       'mixed': {'username': name, 'password': password}, 'socks': {'username': name, 'password': password}, 'http': {'username': name, 'password': password},
-      'shadowsocks': {'name': name, 'password': _randomText(44)}, 'shadowsocks16': {'name': name, 'password': _randomText(24)}, 'shadowtls': {'name': name, 'password': _randomText(44)},
+      'shadowsocks': {'name': name, 'password': _randomBase64(32)}, 'shadowsocks16': {'name': name, 'password': _randomBase64(16)}, 'shadowtls': {'name': name, 'password': _randomBase64(32)},
       'vmess': {'name': name, 'uuid': uuid, 'alterId': 0}, 'vless': {'name': name, 'uuid': uuid, 'flow': 'xtls-rprx-vision'},
       'anytls': {'name': name, 'password': password}, 'trojan': {'name': name, 'password': password}, 'naive': {'username': name, 'password': password},
       'hysteria': {'name': name, 'auth_str': password}, 'tuic': {'name': name, 'uuid': _uuid(), 'password': password}, 'hysteria2': {'name': name, 'password': password},
     };
+  }
+
+  String _randomBase64(int byteCount) {
+    final random = math.Random.secure();
+    return base64Encode(List<int>.generate(byteCount, (_) => random.nextInt(256)));
   }
 
   String _randomText(int length) {

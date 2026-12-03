@@ -1,5 +1,7 @@
 package common
 
+import "sort"
+
 // UnionUintArray returns a new unique slice that contains all elements from both input slices
 func UnionUintArray(a []uint, b []uint) []uint {
 	m := make(map[uint]bool)
@@ -9,10 +11,11 @@ func UnionUintArray(a []uint, b []uint) []uint {
 	for _, v := range b {
 		m[v] = true
 	}
-	var res []uint
+	res := make([]uint, 0, len(m))
 	for k := range m {
 		res = append(res, k)
 	}
+	sort.Slice(res, func(i, j int) bool { return res[i] < res[j] })
 	return res
 }
 

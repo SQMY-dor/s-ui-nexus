@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
@@ -16,6 +17,8 @@ class ApiException implements Exception {
 }
 
 class ApiClient {
+  static const _reservedHeaders = {'authorization', 'host', 'content-length', 'cookie'};
+
   ApiClient(ConnectionProfile profile, {this._localeCode = 'en'})
       : _profile = profile,
         _dio = Dio(
@@ -24,10 +27,14 @@ class ApiClient {
             connectTimeout: const Duration(seconds: 15),
             receiveTimeout: const Duration(seconds: 30),
             sendTimeout: const Duration(seconds: 30),
+            followRedirects: false,
             responseType: ResponseType.json,
           ),
         ) {
-    _dio.options.headers.addAll(profile.activeHeaders);
+    for (final entry in profile.activeHeaders.entries) {
+      if (_reservedHeaders.contains(entry.key.trim().toLowerCase())) continue;
+      _dio.options.headers[entry.key.trim()] = entry.value.trim();
+    }
     if (profile.token.isNotEmpty) {
       _dio.options.headers['Authorization'] = 'Bearer ${profile.token}';
     }
@@ -87,8 +94,9 @@ class ApiClient {
             statusCode: response.statusCode,
           );
         }
+        return body;
       }
-      return body;
+      throw ApiException(_apiText(_localeCode, 'requestFailed'), statusCode: response.statusCode);
     } on ApiException {
       rethrow;
     } on DioException catch (error) {
@@ -101,12 +109,26 @@ class ApiClient {
     String? message;
     if (data is Map) {
       message = data['error']?.toString() ?? data['msg']?.toString();
+    } else if (data is List<int> && data.isNotEmpty) {
+      try {
+        final decoded = jsonDecode(utf8.decode(data, allowMalformed: true));
+        if (decoded is Map) {
+          message = decoded['error']?.toString() ?? decoded['msg']?.toString();
+        }
+      } catch (_) {}
+    } else if (data is String && data.trim().startsWith('{')) {
+      try {
+        final decoded = jsonDecode(data);
+        if (decoded is Map) {
+          message = decoded['error']?.toString() ?? decoded['msg']?.toString();
+        }
+      } catch (_) {}
     }
     message ??= switch (error.type) {
       DioExceptionType.connectionTimeout => _apiText(_localeCode, 'connectionTimeout'),
       DioExceptionType.connectionError => _apiText(_localeCode, 'connectionError'),
       DioExceptionType.badCertificate => _apiText(_localeCode, 'badCertificate'),
-      DioExceptionType.receiveTimeout => _apiText(_localeCode, 'receiveTimeout'),
+      DioExceptionType.receiveTimeout || DioExceptionType.sendTimeout => _apiText(_localeCode, 'receiveTimeout'),
       _ => error.message ?? _apiText(_localeCode, 'requestFailed'),
     };
     return ApiException(message, statusCode: error.response?.statusCode);
@@ -124,7 +146,7 @@ class ApiClient {
     final result = await client.post('auth/login', data: {
       'username': username,
       'password': password,
-	  if (code.trim().isNotEmpty) 'code': code.trim(),
+      if (code.trim().isNotEmpty) 'code': code.trim(),
       'expiryDays': expiryDays,
     });
     return Map<String, dynamic>.from(result as Map);

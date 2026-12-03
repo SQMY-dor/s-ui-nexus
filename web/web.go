@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"embed"
 	"errors"
@@ -56,6 +57,11 @@ func (s *Server) initRouter() (*gin.Engine, error) {
 	}
 
 	engine := gin.Default()
+	if s.settingService.WebBehindProxy() {
+		_ = engine.SetTrustedProxies([]string{"127.0.0.1", "::1"})
+	} else {
+		_ = engine.SetTrustedProxies(nil)
+	}
 
 	// Load the HTML template
 	t := template.New("").Funcs(engine.FuncMap)
@@ -87,7 +93,14 @@ func (s *Server) initRouter() (*gin.Engine, error) {
 	engine.Use(gzip.Gzip(gzip.DefaultCompression))
 	assetsBasePath := base_url + "assets/"
 
-	store := cookie.NewStore(secret)
+	authKey := sha256.Sum256(append([]byte("s-ui-session-auth:"), secret...))
+	encKey := sha256.Sum256(append([]byte("s-ui-session-enc:"), secret...))
+	store := cookie.NewStore(authKey[:], encKey[:])
+	store.Options(sessions.Options{
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+	})
 	engine.Use(sessions.Sessions("s-ui-next", store))
 
 	engine.Use(func(c *gin.Context) {
@@ -104,13 +117,13 @@ func (s *Server) initRouter() (*gin.Engine, error) {
 		c.Next()
 	})
 
-	// Serve the assets folder
+	// Serve the assets folder without directory listings.
 	assetsFS, err := fs.Sub(content, "html/assets")
 	if err != nil {
-		panic(err)
+		return nil, err
 	}
 
-	engine.StaticFS(assetsBasePath, http.FS(assetsFS))
+	engine.StaticFS(assetsBasePath, noDirListingFS{http.FS(assetsFS)})
 
 	group_apiv2 := engine.Group(base_url + "apiv2")
 	apiv2 := api.NewAPIv2Handler(group_apiv2)
@@ -146,6 +159,9 @@ func (s *Server) initRouter() (*gin.Engine, error) {
 }
 
 func (s *Server) Start() (err error) {
+	if s.ctx == nil || s.ctx.Err() != nil {
+		s.ctx, s.cancel = context.WithCancel(context.Background())
+	}
 	//This is an anonymous function, no function name
 	defer func() {
 		if err != nil {
@@ -218,29 +234,60 @@ func (s *Server) Start() (err error) {
 
 func (s *Server) Stop() error {
 	network.ReleaseTLS("web")
+	httpServer := s.httpServer
+	listener := s.listener
+	s.httpServer = nil
+	s.listener = nil
 	var err error
-	if s.httpServer != nil {
+	if httpServer != nil {
 		shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 30*time.Second)
-		err = s.httpServer.Shutdown(shutdownCtx)
+		err = httpServer.Shutdown(shutdownCtx)
 		cancelShutdown()
 		if err != nil {
-			s.cancel()
-			if s.listener != nil {
-				_ = s.listener.Close()
+			if s.cancel != nil {
+				s.cancel()
+			}
+			if listener != nil {
+				_ = listener.Close()
 			}
 			return err
 		}
-	} else if s.listener != nil {
-		err = s.listener.Close()
+	} else if listener != nil {
+		err = listener.Close()
 		if err != nil {
-			s.cancel()
+			if s.cancel != nil {
+				s.cancel()
+			}
 			return err
 		}
 	}
-	s.cancel()
+	if s.cancel != nil {
+		s.cancel()
+	}
 	return nil
 }
 
 func (s *Server) GetCtx() context.Context {
 	return s.ctx
+}
+
+type noDirListingFS struct {
+	fs http.FileSystem
+}
+
+func (n noDirListingFS) Open(name string) (http.File, error) {
+	f, err := n.fs.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	if info.IsDir() {
+		_ = f.Close()
+		return nil, fs.ErrNotExist
+	}
+	return f, nil
 }

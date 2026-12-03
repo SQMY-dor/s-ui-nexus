@@ -9,18 +9,20 @@ import (
 )
 
 func (c *Core) AddInbound(config []byte) error {
-	if !c.IsRunning() {
+	managerMu.RLock()
+	defer managerMu.RUnlock()
+	if !c.IsRunning() || inbound_manager == nil || factory == nil {
 		return common.NewError("sing-box is not running")
 	}
 	var err error
 	var inbound_config option.Inbound
-	err = inbound_config.UnmarshalJSONContext(c.GetCtx(), config)
+	err = inbound_config.UnmarshalJSONContext(globalCtx, config)
 	if err != nil {
 		return err
 	}
 
 	err = inbound_manager.Create(
-		c.GetCtx(),
+		globalCtx,
 		router,
 		factory.NewLogger("inbound/"+inbound_config.Type+"["+inbound_config.Tag+"]"),
 		inbound_config.Tag,
@@ -34,7 +36,9 @@ func (c *Core) AddInbound(config []byte) error {
 }
 
 func (c *Core) RemoveInbound(tag string) error {
-	if !c.IsRunning() {
+	managerMu.RLock()
+	defer managerMu.RUnlock()
+	if !c.IsRunning() || inbound_manager == nil {
 		return common.NewError("sing-box is not running")
 	}
 	logger.Info("remove inbound: ", tag)
@@ -42,18 +46,20 @@ func (c *Core) RemoveInbound(tag string) error {
 }
 
 func (c *Core) AddOutbound(config []byte) error {
-	if !c.IsRunning() {
+	managerMu.RLock()
+	defer managerMu.RUnlock()
+	if !c.IsRunning() || outbound_manager == nil || factory == nil {
 		return common.NewError("sing-box is not running")
 	}
 	var err error
 	var outbound_config option.Outbound
 
-	err = outbound_config.UnmarshalJSONContext(c.GetCtx(), config)
+	err = outbound_config.UnmarshalJSONContext(globalCtx, config)
 	if err != nil {
 		return err
 	}
 
-	outboundCtx := adapter.WithContext(c.GetCtx(), &adapter.InboundContext{
+	outboundCtx := adapter.WithContext(globalCtx, &adapter.InboundContext{
 		Outbound: outbound_config.Tag,
 	})
 
@@ -72,7 +78,9 @@ func (c *Core) AddOutbound(config []byte) error {
 }
 
 func (c *Core) RemoveOutbound(tag string) error {
-	if !c.IsRunning() {
+	managerMu.RLock()
+	defer managerMu.RUnlock()
+	if !c.IsRunning() || outbound_manager == nil {
 		return common.NewError("sing-box is not running")
 	}
 	logger.Info("remove outbound: ", tag)
@@ -80,19 +88,21 @@ func (c *Core) RemoveOutbound(tag string) error {
 }
 
 func (c *Core) AddEndpoint(config []byte) error {
-	if !c.IsRunning() {
+	managerMu.RLock()
+	defer managerMu.RUnlock()
+	if !c.IsRunning() || endpoint_manager == nil || factory == nil {
 		return common.NewError("sing-box is not running")
 	}
 	var err error
 	var endpoint_config option.Endpoint
 
-	err = endpoint_config.UnmarshalJSONContext(c.GetCtx(), config)
+	err = endpoint_config.UnmarshalJSONContext(globalCtx, config)
 	if err != nil {
 		return err
 	}
 
 	err = endpoint_manager.Create(
-		c.GetCtx(),
+		globalCtx,
 		router,
 		factory.NewLogger("endpoint/"+endpoint_config.Type+"["+endpoint_config.Tag+"]"),
 		endpoint_config.Tag,
@@ -106,7 +116,9 @@ func (c *Core) AddEndpoint(config []byte) error {
 }
 
 func (c *Core) RemoveEndpoint(tag string) error {
-	if !c.IsRunning() {
+	managerMu.RLock()
+	defer managerMu.RUnlock()
+	if !c.IsRunning() || endpoint_manager == nil {
 		return common.NewError("sing-box is not running")
 	}
 	logger.Info("remove endpoint: ", tag)
@@ -114,19 +126,21 @@ func (c *Core) RemoveEndpoint(tag string) error {
 }
 
 func (c *Core) AddService(config []byte) error {
-	if !c.IsRunning() {
+	managerMu.RLock()
+	defer managerMu.RUnlock()
+	if !c.IsRunning() || service_manager == nil || factory == nil {
 		return common.NewError("sing-box is not running")
 	}
 	var err error
 	var srv_config option.Service
 
-	err = srv_config.UnmarshalJSONContext(c.GetCtx(), config)
+	err = srv_config.UnmarshalJSONContext(globalCtx, config)
 	if err != nil {
 		return err
 	}
 
 	err = service_manager.Create(
-		c.GetCtx(),
+		globalCtx,
 		factory.NewLogger("service/"+srv_config.Type+"["+srv_config.Tag+"]"),
 		srv_config.Tag,
 		srv_config.Type,
@@ -139,7 +153,9 @@ func (c *Core) AddService(config []byte) error {
 }
 
 func (c *Core) RemoveService(tag string) error {
-	if !c.IsRunning() {
+	managerMu.RLock()
+	defer managerMu.RUnlock()
+	if !c.IsRunning() || service_manager == nil {
 		return common.NewError("sing-box is not running")
 	}
 	logger.Info("remove service: ", tag)

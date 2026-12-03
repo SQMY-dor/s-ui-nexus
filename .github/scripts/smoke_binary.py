@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import socket
 import subprocess
 import sys
 import tempfile
@@ -13,17 +14,30 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+
+def _free_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(('127.0.0.1', 0))
+        return sock.getsockname()[1]
+
+
 binary = str(Path(sys.argv[1]).resolve())
 subprocess.run([binary, '-v'], check=True, timeout=15)
+web_port = _free_port()
+sub_port = _free_port()
+while sub_port == web_port:
+    sub_port = _free_port()
+
 with tempfile.TemporaryDirectory(prefix='s-ui-smoke-') as directory:
+    log_path = Path(directory) / 'server.log'
     env = {**os.environ, 'SUI_DB_FOLDER': directory, 'container': 'true'}
-    subprocess.run([binary, 'setting', '-port', '22095', '-path', '/ci/',
-                    '-subPort', '22096', '-subPath', '/sub/'],
+    subprocess.run([binary, 'setting', '-port', str(web_port), '-path', '/ci/',
+                    '-subPort', str(sub_port), '-subPath', '/sub/'],
                    env=env, check=True, stdout=subprocess.DEVNULL, timeout=15)
-    with open(Path(directory) / 'server.log', 'w') as log:
+    with open(log_path, 'w', encoding='utf-8') as log:
         process = subprocess.Popen([binary], env=env, stdout=log, stderr=log)
         try:
-            base = 'http://127.0.0.1:22095/ci/'
+            base = f'http://127.0.0.1:{web_port}/ci/'
             for attempt in range(40):
                 try:
                     with urllib.request.urlopen(base, timeout=2) as response:
@@ -72,6 +86,17 @@ with tempfile.TemporaryDirectory(prefix='s-ui-smoke-') as directory:
             assert 'ci-source' not in json.dumps(updated['config'])
             assert request('status?r=sbd')['sbd']['running']
             print('Packaged binary passed: embedded assets, login, concurrent status/restarts, config save and inbound cleanup.')
+        except Exception:
+            log.flush()
+            try:
+                content = log_path.read_text(encoding='utf-8', errors='replace')
+                if content:
+                    print('--- server.log ---', file=sys.stderr)
+                    print(content[-4000:], file=sys.stderr)
+                    print('--- end server.log ---', file=sys.stderr)
+            except OSError:
+                pass
+            raise
         finally:
             process.terminate()
             try:

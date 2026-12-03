@@ -2,6 +2,7 @@ package model
 
 import (
 	"encoding/json"
+	"errors"
 )
 
 // ManagedRouteRule stores routes owned by S-UI Next. These rules are injected into
@@ -39,9 +40,22 @@ func (o *Endpoint) UnmarshalJSON(data []byte) error {
 	delete(raw, "id")
 	o.Type, _ = raw["type"].(string)
 	delete(raw, "type")
-	o.Tag = raw["tag"].(string)
+	if rawTag, exists := raw["tag"]; exists && rawTag != nil {
+		tag, ok := rawTag.(string)
+		if !ok {
+			return errors.New("endpoint tag must be a string")
+		}
+		o.Tag = tag
+	}
 	delete(raw, "tag")
-	o.Ext, _ = json.MarshalIndent(raw["ext"], "", "  ")
+	if rawExt, exists := raw["ext"]; exists && rawExt != nil {
+		o.Ext, err = json.MarshalIndent(rawExt, "", "  ")
+		if err != nil {
+			return err
+		}
+	} else {
+		o.Ext = nil
+	}
 	delete(raw, "ext")
 
 	// Remaining fields

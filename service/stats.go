@@ -82,7 +82,7 @@ func (s *StatsService) SaveStats(enableTraffic bool) error {
 		return err
 	}
 	if enableTraffic {
-		if err := tx.Create(&stats).Error; err != nil {
+		if err := tx.Create(stats).Error; err != nil {
 			return err
 		}
 	}
@@ -99,15 +99,27 @@ func (s *StatsService) GetStats(resource string, tag string, limit int) ([]model
 	var err error
 	var result []model.Stats
 
+	if limit <= 0 {
+		limit = 1
+	}
 	currentTime := time.Now().Unix()
 	timeDiff := currentTime - (int64(limit) * 3600)
 
 	db := database.GetDB()
-	resources := []string{resource}
 	if resource == "endpoint" {
-		resources = []string{"inbound", "outbound"}
+		var combined []model.Stats
+		for _, res := range []string{"inbound", "outbound"} {
+			var part []model.Stats
+			err = db.Model(model.Stats{}).Where("resource = ? AND tag = ? AND date_time > ?", res, tag, timeDiff).Scan(&part).Error
+			if err != nil {
+				return nil, err
+			}
+			combined = append(combined, s.downsampleStats(part, 60)...)
+		}
+		sort.SliceStable(combined, func(i, j int) bool { return combined[i].DateTime < combined[j].DateTime })
+		return combined, nil
 	}
-	err = db.Model(model.Stats{}).Where("resource in ? AND tag = ? AND date_time > ?", resources, tag, timeDiff).Scan(&result).Error
+	err = db.Model(model.Stats{}).Where("resource = ? AND tag = ? AND date_time > ?", resource, tag, timeDiff).Scan(&result).Error
 	if err != nil {
 		return nil, err
 	}
@@ -117,7 +129,7 @@ func (s *StatsService) GetStats(resource string, tag string, limit int) ([]model
 }
 
 // downsampleStats reduces stats to maxRows rows.
-// Each bucket outputs two rows (direction false and true) with average Traffic.
+// Each bucket outputs two rows (direction false and true) with summed Traffic.
 func (s *StatsService) downsampleStats(stats []model.Stats, maxRows int) []model.Stats {
 	if len(stats) <= maxRows {
 		return stats
@@ -138,23 +150,17 @@ func (s *StatsService) downsampleStats(stats []model.Stats, maxRows int) []model
 		}
 		for _, dir := range []bool{false, true} {
 			var sum int64
-			var count int
 			for _, r := range stats {
 				if r.DateTime >= bucketStart && r.DateTime < bucketEnd && r.Direction == dir {
 					sum += r.Traffic
-					count++
 				}
-			}
-			avg := int64(0)
-			if count > 0 {
-				avg = sum / int64(count)
 			}
 			downsampled = append(downsampled, model.Stats{
 				DateTime:  bucketStart,
 				Resource:  stats[0].Resource,
 				Tag:       stats[0].Tag,
 				Direction: dir,
-				Traffic:   avg,
+				Traffic:   sum,
 			})
 		}
 	}
@@ -171,6 +177,9 @@ func (s *StatsService) GetOnlines() (onlines, error) {
 	}, nil
 }
 func (s *StatsService) DelOldStats(days int) error {
+	if days <= 0 {
+		return nil
+	}
 	oldTime := time.Now().AddDate(0, 0, -(days)).Unix()
 	db := database.GetDB()
 	return db.Where("date_time < ?", oldTime).Delete(model.Stats{}).Error

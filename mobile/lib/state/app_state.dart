@@ -48,26 +48,15 @@ class AppState extends ChangeNotifier {
       final preferred = _profileForId(activeId) ?? profiles.first;
       profile = preferred;
 
-      Object? firstError;
-      final candidates = <ConnectionProfile>[
-        preferred,
-        ...profiles.where((item) => item.id != preferred.id),
-      ];
-      for (final candidate in candidates) {
-        if (candidate.token.isEmpty) continue;
+      if (preferred.token.isNotEmpty) {
         try {
-          await _activateProfile(candidate, persist: true);
+          await _activateProfile(preferred, persist: true);
           error = null;
-          firstError = null;
-          break;
         } catch (exception) {
-          firstError ??= exception;
+          error = exception.toString();
         }
       }
-      if (api == null && firstError != null) {
-        error = firstError.toString();
-      }
-      await _persistProfiles(activeId: api == null ? null : profile?.id);
+      await _persistProfiles(activeId: preferred.id);
     } catch (exception) {
       error = exception.toString();
       api = null;
@@ -252,7 +241,7 @@ class AppState extends ChangeNotifier {
       }
       if (api == client) notifyListeners();
     }
-    return SaveResult(refreshFailed: refreshFailed, applied: apply && const {'endpoints', 'config'}.contains(resource));
+    return SaveResult(refreshFailed: refreshFailed, applied: apply);
   }
 
   Future<void> disconnect({bool revoke = false}) async {
@@ -298,19 +287,26 @@ class AppState extends ChangeNotifier {
   Future<List<ConnectionProfile>> _readProfiles() async {
     final rawProfiles = await _storage.read(key: _profilesKey);
     if (rawProfiles != null && rawProfiles.isNotEmpty) {
-      final decoded = jsonDecode(rawProfiles);
-      if (decoded is List) {
-        return _normalizeProfiles(
-          decoded
-              .whereType<Map>()
-              .map((item) => ConnectionProfile.fromJson(Map<String, dynamic>.from(item))),
-        );
-      }
+      try {
+        final decoded = jsonDecode(rawProfiles);
+        if (decoded is List) {
+          final parsed = <ConnectionProfile>[];
+          for (final item in decoded) {
+            if (item is! Map) continue;
+            try {
+              parsed.add(ConnectionProfile.fromJson(Map<String, dynamic>.from(item)));
+            } catch (_) {}
+          }
+          return _normalizeProfiles(parsed);
+        }
+      } catch (_) {}
     }
 
     final legacy = await _storage.read(key: _legacyProfileKey);
     if (legacy != null && legacy.isNotEmpty) {
-      return _normalizeProfiles([ConnectionProfile.decode(legacy)]);
+      try {
+        return _normalizeProfiles([ConnectionProfile.decode(legacy)]);
+      } catch (_) {}
     }
     return const [];
   }

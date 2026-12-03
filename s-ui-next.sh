@@ -5,6 +5,8 @@ green='\033[0;32m'
 yellow='\033[0;33m'
 plain='\033[0m'
 
+SUI_REPO="${SUI_REPO:-SQMY-dor/s-ui-nexus}"
+
 function LOGD() {
     echo -e "${yellow}[DEG] $* ${plain}"
 }
@@ -32,16 +34,31 @@ fi
 
 echo "The OS release is: $release"
 
+download_file() {
+    local url="$1"
+    local dest="$2"
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL --proto '=https' --tlsv1.2 -o "$dest" "$url"
+    else
+        wget --https-only -q -O "$dest" "$url"
+    fi
+}
+
+valid_domain() {
+    local d="$1"
+    [[ -n "$d" && "$d" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ && "$d" != *".."* ]]
+}
+
 confirm() {
-    if [[ $# > 1 ]]; then
-        echo && read -p "$1 [Default$2]: " temp
-        if [[ x"${temp}" == x"" ]]; then
-            temp=$2
+    if [[ $# -gt 1 ]]; then
+        echo && read -r -p "$1 [Default $2]: " temp
+        if [[ -z "${temp}" ]]; then
+            temp="$2"
         fi
     else
-        read -p "$1 [y/n]: " temp
+        read -r -p "$1 [y/n]: " temp
     fi
-    if [[ x"${temp}" == x"y" || x"${temp}" == x"Y" ]]; then
+    if [[ "${temp}" == "y" || "${temp}" == "Y" ]]; then
         return 0
     else
         return 1
@@ -50,83 +67,112 @@ confirm() {
 
 confirm_restart() {
     confirm "Restart the ${1} service" "y"
-    if [[ $? == 0 ]]; then
-        restart
+    if [[ $? -eq 0 ]]; then
+        restart "$1"
     else
         show_menu
     fi
 }
 
 before_show_menu() {
-    echo && echo -n -e "${yellow}Press enter to return to the main menu: ${plain}" && read temp
+    echo && echo -n -e "${yellow}Press enter to return to the main menu: ${plain}" && read -r temp
     show_menu
 }
 
+run_remote_install() {
+    local version="${1:-}"
+    local tmp_script
+    tmp_script="$(mktemp)"
+    local url="https://raw.githubusercontent.com/${SUI_REPO}/main/install.sh"
+    if ! download_file "$url" "$tmp_script" || [[ ! -s "$tmp_script" ]]; then
+        rm -f "$tmp_script"
+        LOGE "Failed to download installer from ${url}"
+        return 1
+    fi
+    local rc=0
+    if [[ -n "$version" ]]; then
+        bash "$tmp_script" "$version" || rc=$?
+    else
+        bash "$tmp_script" || rc=$?
+    fi
+    rm -f "$tmp_script"
+    return "$rc"
+}
+
 install() {
-    bash <(curl -Ls https://raw.githubusercontent.com/felixbennettio/s-ui-next/main/install.sh)
-    if [[ $? == 0 ]]; then
-        if [[ $# == 0 ]]; then
-            start
+    if run_remote_install; then
+        if [[ $# -eq 0 ]]; then
+            start s-ui-next
         else
-            start 0
+            start s-ui-next 0
         fi
+    elif [[ $# -eq 0 ]]; then
+        before_show_menu
     fi
 }
 
 update() {
     confirm "This function will forcefully reinstall the latest version, and the data will not be lost. Do you want to continue?" "n"
-    if [[ $? != 0 ]]; then
+    if [[ $? -ne 0 ]]; then
         LOGE "Cancelled"
-        if [[ $# == 0 ]]; then
+        if [[ $# -eq 0 ]]; then
             before_show_menu
         fi
         return 0
     fi
-    bash <(curl -Ls https://raw.githubusercontent.com/felixbennettio/s-ui-next/main/install.sh)
-    if [[ $? == 0 ]]; then
-        LOGI "Update is complete, Panel has automatically restarted "
+    if run_remote_install; then
+        LOGI "Update is complete, Panel has automatically restarted"
         exit 0
+    fi
+    if [[ $# -eq 0 ]]; then
+        before_show_menu
     fi
 }
 
 custom_version() {
-    echo "Enter the panel version (like 0.0.1):"
-    read panel_version
+    echo "Enter the panel version (like v1.4.2):"
+    read -r panel_version
 
-    if [ -z "$panel_version" ]; then
-        echo "Panel version cannot be empty. Exiting."
-    exit 1
+    if [[ -z "$panel_version" ]]; then
+        LOGE "Panel version cannot be empty."
+        before_show_menu
+        return 1
+    fi
+    if [[ ! "$panel_version" =~ ^[A-Za-z0-9._-]+$ ]]; then
+        LOGE "Invalid panel version format: ${panel_version}"
+        before_show_menu
+        return 1
     fi
 
-    download_link="https://raw.githubusercontent.com/felixbennettio/s-ui-next/main/install.sh"
-
-    install_command="bash <(curl -Ls $download_link) $panel_version"
-
-    echo "Downloading and installing panel version $panel_version..."
-    eval $install_command
+    echo "Downloading and installing panel version ${panel_version}..."
+    if run_remote_install "$panel_version"; then
+        LOGI "Panel version ${panel_version} installed successfully."
+        exit 0
+    fi
+    before_show_menu
 }
 
 uninstall() {
     confirm "Are you sure you want to uninstall the panel?" "n"
-    if [[ $? != 0 ]]; then
-        if [[ $# == 0 ]]; then
+    if [[ $? -ne 0 ]]; then
+        if [[ $# -eq 0 ]]; then
             show_menu
         fi
         return 0
     fi
-    systemctl stop s-ui-next
-    systemctl disable s-ui-next
-    rm /etc/systemd/system/s-ui-next.service -f
+    systemctl stop s-ui-next || true
+    systemctl disable s-ui-next || true
+    rm -f /etc/systemd/system/s-ui-next.service
     systemctl daemon-reload
-    systemctl reset-failed
-    rm /etc/s-ui-next/ -rf
-    rm /usr/local/s-ui-next/ -rf
+    systemctl reset-failed || true
+    rm -rf /etc/s-ui-next/
+    rm -rf /usr/local/s-ui-next/
 
     echo ""
-    echo -e "Uninstalled Successfully, If you want to remove this script, then after exiting the script run ${green}rm /usr/local/s-ui-next -f${plain} to delete it."
+    echo -e "Uninstalled Successfully. If you want to remove this script, after exiting run ${green}rm -f /usr/bin/s-ui-next${plain} to delete it."
     echo ""
 
-    if [[ $# == 0 ]]; then
+    if [[ $# -eq 0 ]]; then
         before_show_menu
     fi
 }
@@ -134,17 +180,22 @@ uninstall() {
 reset_admin() {
     echo "It is not recommended to set admin's credentials to default!"
     confirm "Are you sure you want to reset admin's credentials to default ?" "n"
-    if [[ $? == 0 ]]; then
+    if [[ $? -eq 0 ]]; then
         /usr/local/s-ui-next/sui admin -reset
     fi
     before_show_menu
 }
 
 set_admin() {
-    echo "It is not recommended to set admin's credentials to a complex text."
-    read -p "Please set up your username:" config_account
-    read -p "Please set up your password:" config_password
-    /usr/local/s-ui-next/sui admin -username ${config_account} -password ${config_password}
+    echo "Configure administrator credentials:"
+    read -r -p "Please set up your username: " config_account
+    read -rs -p "Please set up your password: " config_password
+    echo ""
+    if [[ -z "${config_account}" || -z "${config_password}" ]]; then
+        LOGE "Username and password cannot be empty."
+    else
+        /usr/local/s-ui-next/sui admin -username "${config_account}" -password "${config_password}"
+    fi
     before_show_menu
 }
 
@@ -155,7 +206,7 @@ view_admin() {
 
 reset_setting() {
     confirm "Are you sure you want to reset settings to default ?" "n"
-    if [[ $? == 0 ]]; then
+    if [[ $? -eq 0 ]]; then
         /usr/local/s-ui-next/sui setting -reset
     fi
     before_show_menu
@@ -163,22 +214,26 @@ reset_setting() {
 
 set_setting() {
     echo -e "Enter the ${yellow}panel port${plain} (leave blank for existing/default value):"
-    read config_port
+    read -r config_port
     echo -e "Enter the ${yellow}panel path${plain} (leave blank for existing/default value):"
-    read config_path
+    read -r config_path
 
     echo -e "Enter the ${yellow}subscription port${plain} (leave blank for existing/default value):"
-    read config_subPort
-    echo -e "Enter the ${yellow}subscription path${plain} (leave blank for existing/default value):" 
-    read config_subPath
+    read -r config_subPort
+    echo -e "Enter the ${yellow}subscription path${plain} (leave blank for existing/default value):"
+    read -r config_subPath
 
     echo -e "${yellow}Initializing, please wait...${plain}"
-    params=""
-    [ -z "$config_port" ] || params="$params -port $config_port"
-    [ -z "$config_path" ] || params="$params -path $config_path"
-    [ -z "$config_subPort" ] || params="$params -subPort $config_subPort"
-    [ -z "$config_subPath" ] || params="$params -subPath $config_subPath"
-    /usr/local/s-ui-next/sui setting ${params}
+    params=()
+    [[ -n "$config_port" ]] && params+=(-port "$config_port")
+    [[ -n "$config_path" ]] && params+=(-path "$config_path")
+    [[ -n "$config_subPort" ]] && params+=(-subPort "$config_subPort")
+    [[ -n "$config_subPath" ]] && params+=(-subPath "$config_subPath")
+    if [[ ${#params[@]} -gt 0 ]]; then
+        /usr/local/s-ui-next/sui setting "${params[@]}"
+    else
+        LOGI "No changes provided."
+    fi
     before_show_menu
 }
 
@@ -189,129 +244,134 @@ view_setting() {
 }
 
 view_uri() {
-    info=$(/usr/local/s-ui-next/sui uri)
-    if [[ $? != 0 ]]; then
+    local info
+    if ! info=$(/usr/local/s-ui-next/sui uri); then
         LOGE "Get current uri error"
-        before_show_menu
+        return 1
     fi
     LOGI "You may access the Panel with following URL(s):"
     echo -e "${green}${info}${plain}"
 }
 
 start() {
-    check_status $1
-    if [[ $? == 0 ]]; then
+    check_status "$1"
+    if [[ $? -eq 0 ]]; then
         echo ""
-        LOGI -e "${1} is running, No need to start again, If you need to restart, please select restart"
+        LOGI "${1} is running, No need to start again, If you need to restart, please select restart"
     else
-        systemctl start $1
+        systemctl start "$1"
         sleep 2
-        check_status $1
-        if [[ $? == 0 ]]; then
+        check_status "$1"
+        if [[ $? -eq 0 ]]; then
             LOGI "${1} Started Successfully"
         else
             LOGE "Failed to start ${1}, Probably because it takes longer than two seconds to start, Please check the log information later"
         fi
     fi
 
-    if [[ $# == 1 ]]; then
+    if [[ $# -eq 1 ]]; then
         before_show_menu
     fi
 }
 
 stop() {
-    check_status $1
-    if [[ $? == 1 ]]; then
+    check_status "$1"
+    if [[ $? -eq 1 ]]; then
         echo ""
         LOGI "${1} stopped, No need to stop again!"
     else
-        systemctl stop $1
+        systemctl stop "$1"
         sleep 2
-        check_status $1
-        if [[ $? == 1 ]]; then
+        check_status "$1"
+        if [[ $? -eq 1 ]]; then
             LOGI "${1} stopped successfully"
         else
             LOGE "Failed to stop ${1}, Probably because the stop time exceeds two seconds, Please check the log information later"
         fi
     fi
 
-    if [[ $# == 1 ]]; then
+    if [[ $# -eq 1 ]]; then
         before_show_menu
     fi
 }
 
 restart() {
-    systemctl restart $1
+    systemctl restart "$1"
     sleep 2
-    check_status $1
-    if [[ $? == 0 ]]; then
+    check_status "$1"
+    if [[ $? -eq 0 ]]; then
         LOGI "${1} Restarted successfully"
     else
         LOGE "Failed to restart ${1}, Probably because it takes longer than two seconds to start, Please check the log information later"
     fi
-    if [[ $# == 1 ]]; then
+    if [[ $# -eq 1 ]]; then
         before_show_menu
     fi
 }
 
 status() {
-    systemctl status s-ui-next -l
-    if [[ $# == 0 ]]; then
+    systemctl status "${1:-s-ui-next}" -l
+    if [[ $# -le 1 ]]; then
         before_show_menu
     fi
 }
 
 enable() {
-    systemctl enable $1
-    if [[ $? == 0 ]]; then
+    systemctl enable "$1"
+    if [[ $? -eq 0 ]]; then
         LOGI "Set ${1} to boot automatically on startup successfully"
     else
         LOGE "Failed to set ${1} Autostart"
     fi
 
-    if [[ $# == 1 ]]; then
+    if [[ $# -eq 1 ]]; then
         before_show_menu
     fi
 }
 
 disable() {
-    systemctl disable $1
-    if [[ $? == 0 ]]; then
+    systemctl disable "$1"
+    if [[ $? -eq 0 ]]; then
         LOGI "Autostart ${1} Cancelled successfully"
     else
         LOGE "Failed to cancel ${1} autostart"
     fi
 
-    if [[ $# == 1 ]]; then
+    if [[ $# -eq 1 ]]; then
         before_show_menu
     fi
 }
 
 show_log() {
-    journalctl -u $1.service -e --no-pager -f
-    if [[ $# == 1 ]]; then
+    journalctl -u "${1}.service" -e --no-pager -f
+    if [[ $# -eq 1 ]]; then
         before_show_menu
     fi
 }
 
 update_shell() {
-    wget -O /usr/bin/s-ui-next -N --no-check-certificate https://github.com/felixbennettio/s-ui-next/raw/main/s-ui-next.sh
-    if [[ $? != 0 ]]; then
+    local tmp_script
+    tmp_script="$(mktemp)"
+    local url="https://raw.githubusercontent.com/${SUI_REPO}/main/s-ui-next.sh"
+    if ! download_file "$url" "$tmp_script" || [[ ! -s "$tmp_script" ]] || ! head -n 1 "$tmp_script" | grep -q '^#!/bin/bash'; then
+        rm -f "$tmp_script"
         echo ""
-        LOGE "Failed to download script, Please check whether the machine can connect Github"
+        LOGE "Failed to download valid management script from ${url}"
         before_show_menu
-    else
-        chmod +x /usr/bin/s-ui-next
-        LOGI "Upgrade script succeeded, Please rerun the script" && exit 0
+        return 1
     fi
+    chmod +x "$tmp_script"
+    mv -f "$tmp_script" /usr/bin/s-ui-next
+    LOGI "Upgrade script succeeded, Please rerun the script" && exit 0
 }
 
 check_status() {
-    if [[ ! -f "/etc/systemd/system/$1.service" ]]; then
+    if [[ ! -f "/etc/systemd/system/${1}.service" ]]; then
         return 2
     fi
-    temp=$(systemctl status "$1" | grep Active | awk '{print $3}' | cut -d "(" -f2 | cut -d ")" -f1)
-    if [[ x"${temp}" == x"running" ]]; then
+    local temp
+    temp=$(systemctl is-active "$1" 2>/dev/null)
+    if [[ "${temp}" == "active" ]]; then
         return 0
     else
         return 1
@@ -319,8 +379,9 @@ check_status() {
 }
 
 check_enabled() {
-    temp=$(systemctl is-enabled $1)
-    if [[ x"${temp}" == x"enabled" ]]; then
+    local temp
+    temp=$(systemctl is-enabled "$1" 2>/dev/null)
+    if [[ "${temp}" == "enabled" ]]; then
         return 0
     else
         return 1
@@ -329,10 +390,10 @@ check_enabled() {
 
 check_uninstall() {
     check_status s-ui-next
-    if [[ $? != 2 ]]; then
+    if [[ $? -ne 2 ]]; then
         echo ""
         LOGE "Panel is already installed, Please do not reinstall"
-        if [[ $# == 0 ]]; then
+        if [[ $# -eq 0 ]]; then
             before_show_menu
         fi
         return 1
@@ -343,10 +404,10 @@ check_uninstall() {
 
 check_install() {
     check_status s-ui-next
-    if [[ $? == 2 ]]; then
+    if [[ $? -eq 2 ]]; then
         echo ""
         LOGE "Please install the panel first"
-        if [[ $# == 0 ]]; then
+        if [[ $# -eq 0 ]]; then
             before_show_menu
         fi
         return 1
@@ -356,15 +417,15 @@ check_install() {
 }
 
 show_status() {
-    check_status $1
+    check_status "$1"
     case $? in
     0)
         echo -e "${1} state: ${green}Running${plain}"
-        show_enable_status $1
+        show_enable_status "$1"
         ;;
     1)
         echo -e "${1} state: ${yellow}Not Running${plain}"
-        show_enable_status $1
+        show_enable_status "$1"
         ;;
     2)
         echo -e "${1} state: ${red}Not Installed${plain}"
@@ -373,8 +434,8 @@ show_status() {
 }
 
 show_enable_status() {
-    check_enabled $1
-    if [[ $? == 0 ]]; then
+    check_enabled "$1"
+    if [[ $? -eq 0 ]]; then
         echo -e "Start ${1} automatically: ${green}Yes${plain}"
     else
         echo -e "Start ${1} automatically: ${red}No${plain}"
@@ -382,8 +443,7 @@ show_enable_status() {
 }
 
 check_s_ui_next_status() {
-    count=$(ps -ef | grep "sui" | grep -v "grep" | wc -l)
-    if [[ count -ne 0 ]]; then
+    if pgrep -x "sui" >/dev/null 2>&1; then
         return 0
     else
         return 1
@@ -392,7 +452,7 @@ check_s_ui_next_status() {
 
 show_s_ui_next_status() {
     check_s_ui_next_status
-    if [[ $? == 0 ]]; then
+    if [[ $? -eq 0 ]]; then
         echo -e "s-ui-next state: ${green}Running${plain}"
     else
         echo -e "s-ui-next state: ${red}Not Running${plain}"
@@ -403,30 +463,35 @@ bbr_menu() {
     echo -e "${green}\t1.${plain} Enable BBR"
     echo -e "${green}\t2.${plain} Disable BBR"
     echo -e "${green}\t0.${plain} Back to Main Menu"
-    read -p "Choose an option: " choice
+    read -r -p "Choose an option: " choice
     case "$choice" in
     0)
         show_menu
         ;;
     1)
         enable_bbr
+        before_show_menu
         ;;
     2)
         disable_bbr
+        before_show_menu
         ;;
-    *) echo "Invalid choice" ;;
+    *)
+        echo "Invalid choice"
+        before_show_menu
+        ;;
     esac
 }
 
 disable_bbr() {
     if ! grep -q "net.core.default_qdisc=fq" /etc/sysctl.conf || ! grep -q "net.ipv4.tcp_congestion_control=bbr" /etc/sysctl.conf; then
         echo -e "${yellow}BBR is not currently enabled.${plain}"
-        exit 0
+        return 0
     fi
     sed -i 's/net.core.default_qdisc=fq/net.core.default_qdisc=pfifo_fast/' /etc/sysctl.conf
     sed -i 's/net.ipv4.tcp_congestion_control=bbr/net.ipv4.tcp_congestion_control=cubic/' /etc/sysctl.conf
     sysctl -p
-    if [[ $(sysctl net.ipv4.tcp_congestion_control | awk '{print $3}') == "cubic" ]]; then
+    if [[ $(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null) == "cubic" ]]; then
         echo -e "${green}BBR has been replaced with CUBIC successfully.${plain}"
     else
         echo -e "${red}Failed to replace BBR with CUBIC. Please check your system configuration.${plain}"
@@ -436,7 +501,7 @@ disable_bbr() {
 enable_bbr() {
     if grep -q "net.core.default_qdisc=fq" /etc/sysctl.conf && grep -q "net.ipv4.tcp_congestion_control=bbr" /etc/sysctl.conf; then
         echo -e "${green}BBR is already enabled!${plain}"
-        exit 0
+        return 0
     fi
     case "${release}" in
     ubuntu | debian | armbian)
@@ -453,13 +518,13 @@ enable_bbr() {
         ;;
     *)
         echo -e "${red}Unsupported operating system. Please check the script and install the necessary packages manually.${plain}\n"
-        exit 1
+        return 1
         ;;
     esac
     echo "net.core.default_qdisc=fq" | tee -a /etc/sysctl.conf
     echo "net.ipv4.tcp_congestion_control=bbr" | tee -a /etc/sysctl.conf
     sysctl -p
-    if [[ $(sysctl net.ipv4.tcp_congestion_control | awk '{print $3}') == "bbr" ]]; then
+    if [[ $(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null) == "bbr" ]]; then
         echo -e "${green}BBR has been enabled successfully.${plain}"
     else
         echo -e "${red}Failed to enable BBR. Please check your system configuration.${plain}"
@@ -467,15 +532,22 @@ enable_bbr() {
 }
 
 install_acme() {
-    cd ~
-    LOGI "install acme..."
-    curl https://get.acme.sh | sh
-    if [ $? -ne 0 ]; then
+    local tmp_script
+    tmp_script="$(mktemp)"
+    LOGI "Installing acme.sh..."
+    if ! download_file "https://get.acme.sh" "$tmp_script" || [[ ! -s "$tmp_script" ]]; then
+        rm -f "$tmp_script"
+        LOGE "Failed to download acme.sh installer"
+        return 1
+    fi
+    local rc=0
+    (cd ~ && sh "$tmp_script") || rc=$?
+    rm -f "$tmp_script"
+    if [[ $rc -ne 0 ]]; then
         LOGE "install acme failed"
         return 1
-    else
-        LOGI "install acme succeed"
     fi
+    LOGI "install acme succeed"
     return 0
 }
 
@@ -484,38 +556,54 @@ ssl_cert_issue_main() {
     echo -e "${green}\t2.${plain} Revoke"
     echo -e "${green}\t3.${plain} Force Renew"
     echo -e "${green}\t4.${plain} Self-signed Certificate"
-    read -p "Choose an option: " choice
+    read -r -p "Choose an option: " choice
     case "$choice" in
         1) ssl_cert_issue ;;
-        2) 
+        2)
             local domain=""
-            read -p "Please enter your domain name to revoke the certificate: " domain
-            ~/.acme.sh/acme.sh --revoke -d ${domain}
+            read -r -p "Please enter your domain name to revoke the certificate: " domain
+            if ! valid_domain "$domain"; then
+                LOGE "Invalid domain name."
+                before_show_menu
+                return 1
+            fi
+            ~/.acme.sh/acme.sh --revoke -d "${domain}"
             LOGI "Certificate revoked"
+            before_show_menu
             ;;
         3)
             local domain=""
-            read -p "Please enter your domain name to forcefully renew an SSL certificate: " domain
-            ~/.acme.sh/acme.sh --renew -d ${domain} --force ;;
+            read -r -p "Please enter your domain name to forcefully renew an SSL certificate: " domain
+            if ! valid_domain "$domain"; then
+                LOGE "Invalid domain name."
+                before_show_menu
+                return 1
+            fi
+            ~/.acme.sh/acme.sh --renew -d "${domain}" --force
+            before_show_menu
+            ;;
         4)
             generate_self_signed_cert
             ;;
-        *) echo "Invalid choice" ;;
+        *)
+            echo "Invalid choice"
+            before_show_menu
+            ;;
     esac
 }
 
 ssl_cert_issue() {
-    if ! command -v ~/.acme.sh/acme.sh &>/dev/null; then
-        echo "acme.sh could not be found. we will install it"
-        install_acme
-        if [ $? -ne 0 ]; then
+    if [[ ! -x "$HOME/.acme.sh/acme.sh" ]]; then
+        echo "acme.sh could not be found. Installing it..."
+        if ! install_acme; then
             LOGE "install acme failed, please check logs"
-            exit 1
+            before_show_menu
+            return 1
         fi
     fi
     case "${release}" in
     ubuntu | debian | armbian)
-        apt update && apt install socat -y
+        apt-get update && apt-get install -y socat
         ;;
     centos | almalinux | rocky | oracle)
         yum -y update && yum -y install socat
@@ -528,76 +616,85 @@ ssl_cert_issue() {
         ;;
     *)
         echo -e "${red}Unsupported operating system. Please check the script and install the necessary packages manually.${plain}\n"
-        exit 1
+        before_show_menu
+        return 1
         ;;
     esac
-    if [ $? -ne 0 ]; then
+    if [[ $? -ne 0 ]]; then
         LOGE "install socat failed, please check logs"
-        exit 1
+        before_show_menu
+        return 1
     else
         LOGI "install socat succeed..."
     fi
 
     local domain=""
-    read -p "Please enter your domain name:" domain
-    LOGD "your domain is:${domain},check it..."
-    local currentCert=$(~/.acme.sh/acme.sh --list | tail -1 | awk '{print $1}')
+    read -r -p "Please enter your domain name: " domain
+    if ! valid_domain "$domain"; then
+        LOGE "Invalid or empty domain name."
+        before_show_menu
+        return 1
+    fi
+    LOGD "Your domain is: ${domain}, checking..."
 
-    if [ ${currentCert} == ${domain} ]; then
-        local certInfo=$(~/.acme.sh/acme.sh --list)
-        LOGE "system already has certs here,can not issue again,current certs details:"
+    if ~/.acme.sh/acme.sh --list | awk -v d="$domain" 'NR>1 && $1 == d { found=1 } END { exit !found }'; then
+        local certInfo
+        certInfo=$(~/.acme.sh/acme.sh --list)
+        LOGE "System already has a certificate for ${domain}, cannot issue again. Current certs:"
         LOGI "$certInfo"
-        exit 1
+        before_show_menu
+        return 1
     else
-        LOGI "your domain is ready for issuing cert now..."
+        LOGI "Your domain is ready for issuing cert now..."
     fi
 
-    certPath="/root/cert/${domain}"
-    if [ ! -d "$certPath" ]; then
-        mkdir -p "$certPath"
-    else
-        rm -rf "$certPath"
-        mkdir -p "$certPath"
-    fi
+    local certPath="/root/cert/${domain}"
+    rm -rf "$certPath"
+    mkdir -p "$certPath"
+    chmod 700 "$certPath"
 
-    local WebPort=80
-    read -p "please choose which port do you use,default will be 80 port:" WebPort
-    if [[ ${WebPort} -gt 65535 || ${WebPort} -lt 1 ]]; then
-        LOGE "your input ${WebPort} is invalid,will use default port"
+    local WebPort=""
+    read -r -p "Please choose which port to use (default 80): " WebPort
+    WebPort="${WebPort:-80}"
+    if [[ ! "${WebPort}" =~ ^[0-9]+$ || "${WebPort}" -gt 65535 || "${WebPort}" -lt 1 ]]; then
+        LOGE "Your input '${WebPort}' is invalid, using default port 80"
+        WebPort=80
     fi
-    LOGI "will use port:${WebPort} to issue certs,please make sure this port is open..."
+    LOGI "Will use port ${WebPort} to issue certs; please make sure this port is open..."
     ~/.acme.sh/acme.sh --set-default-ca --server letsencrypt
-    ~/.acme.sh/acme.sh --issue -d ${domain} --standalone --httpport ${WebPort}
-    if [ $? -ne 0 ]; then
-        LOGE "issue certs failed,please check logs"
-        rm -rf ~/.acme.sh/${domain}
-        exit 1
+    if ! ~/.acme.sh/acme.sh --issue -d "${domain}" --standalone --httpport "${WebPort}"; then
+        LOGE "Issue certs failed, please check logs"
+        rm -rf "$HOME/.acme.sh/${domain}" "$HOME/.acme.sh/${domain}_ecc"
+        before_show_menu
+        return 1
     else
-        LOGE "issue certs succeed,installing certs..."
+        LOGI "Issue certs succeeded, installing certs..."
     fi
-    ~/.acme.sh/acme.sh --installcert -d ${domain} \
-        --key-file /root/cert/${domain}/privkey.pem \
-        --fullchain-file /root/cert/${domain}/fullchain.pem
+    if ! ~/.acme.sh/acme.sh --installcert -d "${domain}" \
+        --key-file "${certPath}/privkey.pem" \
+        --fullchain-file "${certPath}/fullchain.pem"; then
+        LOGE "Install certs failed"
+        rm -rf "$HOME/.acme.sh/${domain}" "$HOME/.acme.sh/${domain}_ecc"
+        before_show_menu
+        return 1
+    else
+        LOGI "Install certs succeeded, enabling auto renew..."
+    fi
 
-    if [ $? -ne 0 ]; then
-        LOGE "install certs failed,exit"
-        rm -rf ~/.acme.sh/${domain}
-        exit 1
-    else
-        LOGI "install certs succeed,enable auto renew..."
-    fi
+    chmod 700 "$certPath"
+    chmod 644 "${certPath}/fullchain.pem"
+    chmod 600 "${certPath}/privkey.pem"
 
-    ~/.acme.sh/acme.sh --upgrade --auto-upgrade
-    if [ $? -ne 0 ]; then
-        LOGE "auto renew failed, certs details:"
-        ls -lah cert/*
-        chmod 755 $certPath/*
-        exit 1
+    if ! ~/.acme.sh/acme.sh --upgrade --auto-upgrade; then
+        LOGE "Auto renew setup failed, certs details:"
+        ls -lah "$certPath/"
+        before_show_menu
+        return 1
     else
-        LOGI "auto renew succeed, certs details:"
-        ls -lah cert/*
-        chmod 755 $certPath/*
+        LOGI "Auto renew succeeded, certs details:"
+        ls -lah "$certPath/"
     fi
+    before_show_menu
 }
 
 ssl_cert_issue_CF() {
@@ -606,101 +703,107 @@ ssl_cert_issue_CF() {
     echo "1) New certificate from Cloudflare"
     echo "2) Force renew existing Certificates"
     echo "3) Back to Menu"
-    read -p "Enter your choice [1-3]: " choice
+    read -r -p "Enter your choice [1-3]: " choice
 
-    certPath="/root/cert-CF"
+    local certBase="/root/cert-CF"
 
-    case $choice in
+    case "$choice" in
         1|2)
-            force_flag=""
-            if [ "$choice" -eq 2 ]; then
-                force_flag="--force"
+            local force_flag=()
+            if [[ "$choice" -eq 2 ]]; then
+                force_flag=(--force)
                 echo "Forcing SSL certificate reissuance..."
             else
                 echo "Starting SSL certificate issuance..."
             fi
-            
+
             LOGD "******Instructions for use******"
             LOGI "This Acme script requires the following data:"
-            LOGI "1.Cloudflare Registered e-mail"
-            LOGI "2.Cloudflare Global API Key"
-            LOGI "3.The domain name that has been resolved DNS to the current server by Cloudflare"
-            LOGI "4.The script applies for a certificate. The default installation path is /root/cert "
-            confirm "Confirmed?[y/n]" "y"
-            if [ $? -eq 0 ]; then
-                if ! command -v ~/.acme.sh/acme.sh &>/dev/null; then
+            LOGI "1. Cloudflare Registered e-mail"
+            LOGI "2. Cloudflare Global API Key"
+            LOGI "3. The domain name whose DNS is managed by Cloudflare"
+            LOGI "4. Certificates will be installed under ${certBase}/<domain>"
+            if confirm "Confirmed?[y/n]" "y"; then
+                if [[ ! -x "$HOME/.acme.sh/acme.sh" ]]; then
                     echo "acme.sh could not be found. Installing..."
-                    install_acme
-                    if [ $? -ne 0 ]; then
+                    if ! install_acme; then
                         LOGE "Install acme failed, please check logs"
-                        exit 1
+                        before_show_menu
+                        return 1
                     fi
                 fi
 
-                CF_Domain=""
-                if [ ! -d "$certPath" ]; then
-                    mkdir -p $certPath
-                else
-                    rm -rf $certPath
-                    mkdir -p $certPath
-                fi
-
+                local CF_Domain=""
                 LOGD "Please set a domain name:"
-                read -p "Input your domain here: " CF_Domain
+                read -r -p "Input your domain here: " CF_Domain
+                if ! valid_domain "$CF_Domain"; then
+                    LOGE "Invalid or empty domain name."
+                    before_show_menu
+                    return 1
+                fi
                 LOGD "Your domain name is set to: ${CF_Domain}"
 
-                CF_GlobalKey=""
-                CF_AccountEmail=""
+                local CF_GlobalKey=""
+                local CF_AccountEmail=""
                 LOGD "Please set the API key:"
-                read -p "Input your key here: " CF_GlobalKey
-                LOGD "Your API key is: ${CF_GlobalKey}"
+                read -rs -p "Input your key here: " CF_GlobalKey
+                echo ""
+                if [[ -z "${CF_GlobalKey}" ]]; then
+                    LOGE "API key cannot be empty."
+                    before_show_menu
+                    return 1
+                fi
 
                 LOGD "Please set up registered email:"
-                read -p "Input your email here: " CF_AccountEmail
+                read -r -p "Input your email here: " CF_AccountEmail
+                if [[ -z "${CF_AccountEmail}" ]]; then
+                    LOGE "Email cannot be empty."
+                    before_show_menu
+                    return 1
+                fi
                 LOGD "Your registered email address is: ${CF_AccountEmail}"
 
-                ~/.acme.sh/acme.sh --set-default-ca --server letsencrypt
-                if [ $? -ne 0 ]; then
-                    LOGE "Default CA, Let's Encrypt failed, script exiting..."
-                    exit 1
+                if ! ~/.acme.sh/acme.sh --set-default-ca --server letsencrypt; then
+                    LOGE "Default CA Let's Encrypt failed"
+                    before_show_menu
+                    return 1
                 fi
 
-                export CF_Key="${CF_GlobalKey}"
-                export CF_Email="${CF_AccountEmail}"
+                local domainDir="${certBase}/${CF_Domain}"
+                rm -rf "${domainDir}"
+                mkdir -p "${domainDir}"
+                chmod 700 "${domainDir}"
 
-                ~/.acme.sh/acme.sh --issue --dns dns_cf -d ${CF_Domain} -d *.${CF_Domain} $force_flag --log
-                if [ $? -ne 0 ]; then
-                    LOGE "Certificate issuance failed, script exiting..."
-                    exit 1
+                if ! CF_Key="${CF_GlobalKey}" CF_Email="${CF_AccountEmail}" \
+                    ~/.acme.sh/acme.sh --issue --dns dns_cf -d "${CF_Domain}" -d "*.${CF_Domain}" "${force_flag[@]}" --log; then
+                    LOGE "Certificate issuance failed"
+                    before_show_menu
+                    return 1
                 else
-                    LOGI "Certificate issued Successfully, Installing..."
+                    LOGI "Certificate issued successfully, installing..."
                 fi
 
-                mkdir -p ${certPath}/${CF_Domain}
-                if [ $? -ne 0 ]; then
-                    LOGE "Failed to create directory: ${certPath}/${CF_Domain}"
-                    exit 1
-                fi
-
-                ~/.acme.sh/acme.sh --installcert -d ${CF_Domain} -d *.${CF_Domain} \
-                    --fullchain-file ${certPath}/${CF_Domain}/fullchain.pem \
-                    --key-file ${certPath}/${CF_Domain}/privkey.pem
-
-                if [ $? -ne 0 ]; then
-                    LOGE "Certificate installation failed, script exiting..."
-                    exit 1
+                if ! ~/.acme.sh/acme.sh --installcert -d "${CF_Domain}" -d "*.${CF_Domain}" \
+                    --fullchain-file "${domainDir}/fullchain.pem" \
+                    --key-file "${domainDir}/privkey.pem"; then
+                    LOGE "Certificate installation failed"
+                    before_show_menu
+                    return 1
                 else
-                    LOGI "Certificate installed Successfully, Turning on automatic updates..."
+                    LOGI "Certificate installed successfully, turning on automatic updates..."
                 fi
 
-                ~/.acme.sh/acme.sh --upgrade --auto-upgrade
-                if [ $? -ne 0 ]; then
-                    LOGE "Auto update setup failed, script exiting..."
-                    exit 1
+                chmod 700 "${domainDir}"
+                chmod 644 "${domainDir}/fullchain.pem"
+                chmod 600 "${domainDir}/privkey.pem"
+
+                if ! ~/.acme.sh/acme.sh --upgrade --auto-upgrade; then
+                    LOGE "Auto update setup failed"
+                    before_show_menu
+                    return 1
                 else
                     LOGI "The certificate is installed and auto-renewal is turned on."
-                    ls -lah ${certPath}/${CF_Domain}
-                    chmod 755 ${certPath}/${CF_Domain}
+                    ls -lah "${domainDir}"
                 fi
             fi
             show_menu
@@ -717,7 +820,7 @@ ssl_cert_issue_CF() {
 }
 
 generate_self_signed_cert() {
-    cert_dir="/etc/sing-box"
+    local cert_dir="/etc/sing-box"
     mkdir -p "$cert_dir"
     LOGI "Choose certificate type:"
     echo -e "${green}\t1.${plain} Ed25519 (*recommended*)"
@@ -725,43 +828,45 @@ generate_self_signed_cert() {
     echo -e "${green}\t3.${plain} RSA 4096"
     echo -e "${green}\t4.${plain} ECDSA prime256v1"
     echo -e "${green}\t5.${plain} ECDSA secp384r1"
-    read -p "Enter your choice [1-5, default 1]: " cert_type
-    cert_type=${cert_type:-1}
+    read -r -p "Enter your choice [1-5, default 1]: " cert_type
+    cert_type="${cert_type:-1}"
 
+    local algo
+    local key_opts=()
     case "$cert_type" in
         1)
             algo="ed25519"
-            key_opt="-newkey ed25519"
+            key_opts=(-newkey ed25519)
             ;;
         2)
             algo="rsa"
-            key_opt="-newkey rsa:2048"
+            key_opts=(-newkey rsa:2048)
             ;;
         3)
             algo="rsa"
-            key_opt="-newkey rsa:4096"
+            key_opts=(-newkey rsa:4096)
             ;;
         4)
             algo="ecdsa"
-            key_opt="-newkey ec -pkeyopt ec_paramgen_curve:prime256v1"
+            key_opts=(-newkey ec -pkeyopt ec_paramgen_curve:prime256v1)
             ;;
         5)
             algo="ecdsa"
-            key_opt="-newkey ec -pkeyopt ec_paramgen_curve:secp384r1"
+            key_opts=(-newkey ec -pkeyopt ec_paramgen_curve:secp384r1)
             ;;
         *)
             algo="ed25519"
-            key_opt="-newkey ed25519"
+            key_opts=(-newkey ed25519)
             ;;
     esac
 
     LOGI "Generating self-signed certificate ($algo)..."
-    sudo openssl req -x509 -nodes -days 3650 $key_opt \
+    if openssl req -x509 -nodes -days 3650 "${key_opts[@]}" \
         -keyout "${cert_dir}/self.key" \
         -out "${cert_dir}/self.crt" \
-        -subj "/CN=myserver"
-    if [[ $? -eq 0 ]]; then
-        sudo chmod 600 "${cert_dir}/self."*
+        -subj "/CN=myserver"; then
+        chmod 600 "${cert_dir}/self.key"
+        chmod 644 "${cert_dir}/self.crt"
         LOGI "Self-signed certificate generated successfully!"
         LOGI "Certificate path: ${cert_dir}/self.crt"
         LOGI "Key path: ${cert_dir}/self.key"
@@ -774,7 +879,7 @@ generate_self_signed_cert() {
 show_usage() {
     echo -e "S-UI Next Control Menu Usage"
     echo -e "------------------------------------------"
-    echo -e "SUBCOMMANDS:" 
+    echo -e "SUBCOMMANDS:"
     echo -e "s-ui-next              - Admin Management Script"
     echo -e "s-ui-next start        - Start s-ui-next"
     echo -e "s-ui-next stop         - Stop s-ui-next"
@@ -823,7 +928,7 @@ show_menu() {
 ————————————————————————————————
  "
     show_status s-ui-next
-    echo && read -p "Please enter your selection [0-20]: " num
+    echo && read -r -p "Please enter your selection [0-20]: " num
 
     case "${num}" in
     0)
@@ -891,12 +996,13 @@ show_menu() {
         ;;
     *)
         LOGE "Please enter the correct number [0-20]"
+        before_show_menu
         ;;
     esac
 }
 
-if [[ $# > 0 ]]; then
-    case $1 in
+if [[ $# -gt 0 ]]; then
+    case "$1" in
     "start")
         check_install 0 && start s-ui-next 0
         ;;
@@ -907,7 +1013,7 @@ if [[ $# > 0 ]]; then
         check_install 0 && restart s-ui-next 0
         ;;
     "status")
-        check_install 0 && status 0
+        check_install 0 && status s-ui-next 0
         ;;
     "enable")
         check_install 0 && enable s-ui-next 0

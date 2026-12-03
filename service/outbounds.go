@@ -60,64 +60,98 @@ func (o *OutboundService) GetAllConfig(db *gorm.DB) ([]json.RawMessage, error) {
 }
 
 func (s *OutboundService) Save(tx *gorm.DB, act string, data json.RawMessage) error {
+	postCommit, err := s.saveWithApply(tx, act, data, true)
+	if err != nil {
+		return err
+	}
+	if postCommit != nil {
+		return postCommit()
+	}
+	return nil
+}
+
+func (s *OutboundService) saveWithApply(tx *gorm.DB, act string, data json.RawMessage, apply bool) (func() error, error) {
 	var err error
+	var postCommit func() error
 
 	switch act {
 	case "new", "edit":
 		var outbound model.Outbound
 		err = outbound.UnmarshalJSON(data)
 		if err != nil {
-			return err
+			return nil, err
+		}
+		if act == "new" {
+			outbound.Id = 0
+		}
+		if act == "edit" && outbound.Id == 0 {
+			return nil, common.NewError("outbound id is required")
 		}
 		outbound.Tag = strings.TrimSpace(outbound.Tag)
 		if err = ensureEgressTagAvailable(tx, "outbound", outbound.Id, outbound.Tag); err != nil {
-			return err
+			return nil, err
 		}
 
-		if corePtr.IsRunning() {
-			configData, err := outbound.MarshalJSON()
+		var oldTag string
+		if act == "edit" {
+			var old model.Outbound
+			err = tx.Model(model.Outbound{}).Select("tag").Where("id = ?", outbound.Id).First(&old).Error
 			if err != nil {
-				return err
+				return nil, err
 			}
-			if act == "edit" {
-				var oldTag string
-				err = tx.Model(model.Outbound{}).Select("tag").Where("id = ?", outbound.Id).Find(&oldTag).Error
-				if err != nil {
-					return err
-				}
-				err = corePtr.RemoveOutbound(oldTag)
-				if err != nil && err != os.ErrInvalid {
-					return err
-				}
-			}
-			err = corePtr.AddOutbound(configData)
+			oldTag = old.Tag
+		}
+
+		var configData []byte
+		if apply && corePtr != nil && corePtr.IsRunning() {
+			configData, err = outbound.MarshalJSON()
 			if err != nil {
-				return err
+				return nil, err
 			}
 		}
 
 		err = tx.Save(&outbound).Error
 		if err != nil {
-			return err
+			return nil, err
+		}
+
+		if apply && corePtr != nil && corePtr.IsRunning() {
+			cfgCopy := configData
+			postCommit = func() error {
+				if corePtr == nil || !corePtr.IsRunning() {
+					return nil
+				}
+				if act == "edit" && oldTag != "" {
+					if remErr := corePtr.RemoveOutbound(oldTag); remErr != nil && remErr != os.ErrInvalid {
+						return remErr
+					}
+				}
+				return corePtr.AddOutbound(cfgCopy)
+			}
 		}
 	case "del":
 		var tag string
 		err = json.Unmarshal(data, &tag)
 		if err != nil {
-			return err
-		}
-		if corePtr.IsRunning() {
-			err = corePtr.RemoveOutbound(tag)
-			if err != nil && err != os.ErrInvalid {
-				return err
-			}
+			return nil, err
 		}
 		err = tx.Where("tag = ?", tag).Delete(model.Outbound{}).Error
 		if err != nil {
-			return err
+			return nil, err
+		}
+		if apply && corePtr != nil && corePtr.IsRunning() {
+			postCommit = func() error {
+				if corePtr == nil || !corePtr.IsRunning() {
+					return nil
+				}
+				if remErr := corePtr.RemoveOutbound(tag); remErr != nil && remErr != os.ErrInvalid {
+					return remErr
+				}
+				return nil
+			}
 		}
 	default:
-		return common.NewErrorf("unknown action: %s", act)
+		return nil, common.NewErrorf("unknown action: %s", act)
 	}
-	return nil
+	return postCommit, nil
 }

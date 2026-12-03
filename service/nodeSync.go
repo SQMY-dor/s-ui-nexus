@@ -56,7 +56,21 @@ var (
 	// still current, so an edit landing mid-run keeps its flag and the next
 	// heartbeat reruns the (by then cheap) diff instead of losing the edit.
 	dirtyGen uint64
+
+	trafficLocksMu   sync.Mutex
+	trafficNodeLocks = map[uint]*sync.Mutex{}
 )
+
+func nodeTrafficLock(nodeID uint) *sync.Mutex {
+	trafficLocksMu.Lock()
+	defer trafficLocksMu.Unlock()
+	mu, ok := trafficNodeLocks[nodeID]
+	if !ok {
+		mu = &sync.Mutex{}
+		trafficNodeLocks[nodeID] = mu
+	}
+	return mu
+}
 
 // nodeLinkPrefix is the single definition of the remark convention marking a
 // client link as owned by a node: refreshNodeLinks stamps it, client saves use
@@ -101,6 +115,9 @@ var refreshLinksMu sync.Mutex
 // nodePost sends an x-www-form-urlencoded apiv2 request (apiv2 save reads
 // c.Request.FormValue, not a JSON body) and unwraps the {success,msg,obj} envelope.
 func (s *NodeSyncService) nodePost(n *model.Node, client *http.Client, action string, form url.Values) (json.RawMessage, error) {
+	if err := validateNodeBaseURL(n.BaseUrl); err != nil {
+		return nil, err
+	}
 	u := nodeApiURL(n, action)
 	req, err := http.NewRequest("POST", u, strings.NewReader(form.Encode()))
 	if err != nil {
@@ -818,6 +835,13 @@ func genNodeReplicaLinks(replica *model.Inbound, c *model.Client) (links []strin
 				for k, v := range addrTls {
 					merged[k] = v
 				}
+				if _, isBool := merged["enabled"].(bool); !isBool {
+					if baseEnabled, ok := baseTls["enabled"].(bool); ok {
+						merged["enabled"] = baseEnabled
+					} else {
+						delete(merged, "enabled")
+					}
+				}
 				a["tls"] = merged
 			}
 		}
@@ -1068,13 +1092,16 @@ func (s *NodeSyncService) ReconcileDirtyOnline() {
 		return
 	}
 	statuses := s.GetStatuses()
+	sem := make(chan struct{}, nodeProbeParallel)
 	for i := range nodes {
 		st, ok := statuses[nodes[i].Id]
 		if !ok || st.State != "online" {
 			continue
 		}
 		id := nodes[i].Id
+		sem <- struct{}{}
 		go func() {
+			defer func() { <-sem }()
 			if err := s.Reconcile(id); err != nil {
 				logger.Warning("nodes: background reconcile failed: ", err)
 			}
@@ -1131,6 +1158,10 @@ func (s *NodeSyncService) CollectTraffic() {
 }
 
 func (s *NodeSyncService) collectNodeTraffic(node *model.Node) error {
+	mu := nodeTrafficLock(node.Id)
+	mu.Lock()
+	defer mu.Unlock()
+
 	client := nodePushClient(node)
 	defer closeIdle(client)
 	current, err := s.actualClusterClients(node, client)
@@ -1138,17 +1169,28 @@ func (s *NodeSyncService) collectNodeTraffic(node *model.Node) error {
 		return err
 	}
 
+	db := database.GetDB()
+	// Refresh latest baselines inside the per-node lock so concurrent runs never
+	// double-count against a stale snapshot.
+	var latestNode model.Node
+	if err := db.Model(model.Node{}).Select("baselines").Where("id = ?", node.Id).First(&latestNode).Error; err != nil {
+		return err
+	}
+
 	// existing baseline
 	baseline := map[string]trafficBaseline{}
-	if node.Baselines != nil {
-		json.Unmarshal(node.Baselines, &baseline)
+	if len(latestNode.Baselines) > 0 {
+		if err := json.Unmarshal(latestNode.Baselines, &baseline); err != nil {
+			logger.Warning("nodes: decode baselines for ", node.Name, ": ", err)
+		}
 	}
 
 	// master client names (only fold traffic for clients we actually own)
 	masterNames := map[string]bool{}
 	var names []string
-	db := database.GetDB()
-	db.Model(model.Client{}).Pluck("name", &names)
+	if err := db.Model(model.Client{}).Pluck("name", &names).Error; err != nil {
+		return err
+	}
 	for _, n := range names {
 		masterNames[n] = true
 	}
@@ -1185,7 +1227,10 @@ func (s *NodeSyncService) collectNodeTraffic(node *model.Node) error {
 	// clients.up/down (which drives volume depletion and delay-start), and when
 	// traffic history is on, record "user" stats rows so the per-client charts
 	// include node traffic too.
-	trafficAge, _ := (&SettingService{}).GetTrafficAge()
+	trafficAge, err := (&SettingService{}).GetTrafficAge()
+	if err != nil {
+		return err
+	}
 	dt := time.Now().Unix()
 	return db.Transaction(func(tx *gorm.DB) error {
 		var stats []model.Stats

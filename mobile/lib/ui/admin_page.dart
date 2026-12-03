@@ -41,6 +41,7 @@ class _AdminPageState extends State<AdminPage> with SingleTickerProviderStateMix
   }
 
   Future<void> load() async {
+    if (!mounted) return;
     setState(() {
       loading = true;
       error = null;
@@ -56,9 +57,9 @@ class _AdminPageState extends State<AdminPage> with SingleTickerProviderStateMix
       } else if (tabs.index == 2) {
         final value = Map<String, dynamic>.from(await api.get('changes', query: {'user': actor.text.trim(), 'search': search.text.trim(), 'limit': 500}) as Map);
         if (mounted) setState(() => changes = List<dynamic>.from(value['items'] as List? ?? const []));
-	  } else {
-		final value = await api.get('auth/security');
-		if (mounted) setState(() => security = Map<String, dynamic>.from(value as Map? ?? const {}));
+      } else {
+        final value = await api.get('auth/security');
+        if (mounted) setState(() => security = Map<String, dynamic>.from(value as Map? ?? const {}));
       }
     } catch (exception) {
       if (mounted) setState(() => error = exception.toString());
@@ -158,81 +159,103 @@ class _AdminPageState extends State<AdminPage> with SingleTickerProviderStateMix
   }
 
   Future<void> enableTotp() async {
-	try {
-	  final setup = Map<String, dynamic>.from(await context.read<AppState>().api!.post('auth/totp/begin') as Map);
-	  if (!mounted) return;
-	  final code = TextEditingController();
-	  final confirmed = await showDialog<bool>(
-		context: context,
-		builder: (dialogContext) => AlertDialog(
-		  title: Text(context.t('admin.enableTotp')),
-		  content: SizedBox(
-			width: 520,
-			child: Column(mainAxisSize: MainAxisSize.min, children: [
-			  Text(context.t('admin.totpSetup')),
-			  const SizedBox(height: 10),
-			  SelectableText(setup['uri']?.toString() ?? setup['secret']?.toString() ?? '', style: const TextStyle(fontFamily: 'monospace')),
-			  const SizedBox(height: 12),
-			  TextField(controller: code, keyboardType: TextInputType.number, decoration: InputDecoration(labelText: context.t('admin.code6'))),
-			]),
-		  ),
-		  actions: [
-			TextButton(onPressed: () => Navigator.pop(dialogContext, false), child: Text(context.t('common.cancel'))),
-			FilledButton(onPressed: () => Navigator.pop(dialogContext, true), child: Text(context.t('common.confirm'))),
-		  ],
-		),
-	  );
-	  if (confirmed != true || !mounted) {
-		code.dispose();
-		return;
-	  }
-	  final result = Map<String, dynamic>.from(await context.read<AppState>().api!.post('auth/totp/enable', data: {'code': code.text.trim()}) as Map);
-	  code.dispose();
-	  if (!mounted) return;
-	  await showDialog<void>(context: context, builder: (resultContext) => AlertDialog(
-		title: Text(context.t('admin.recoveryCodes')),
-		content: SelectableText((result['recoveryCodes'] as List? ?? const []).join('\n'), style: const TextStyle(fontFamily: 'monospace')),
-		actions: [FilledButton(onPressed: () => Navigator.pop(resultContext), child: Text(context.t('admin.saved')))],
-	  ));
-	  await load();
-	} catch (exception) {
-	  if (mounted) showMessage(context, exception.toString(), error: true);
-	}
+    try {
+      final setup = Map<String, dynamic>.from(await context.read<AppState>().api!.post('auth/totp/begin') as Map);
+      if (!mounted) return;
+      final code = TextEditingController();
+      final Map<String, dynamic> result;
+      try {
+        final confirmed = await showDialog<bool>(
+          context: context,
+          builder: (dialogContext) => AlertDialog(
+            title: Text(dialogContext.t('admin.enableTotp')),
+            content: SizedBox(
+              width: 520,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(dialogContext.t('admin.totpSetup')),
+                  const SizedBox(height: 10),
+                  SelectableText(setup['uri']?.toString() ?? setup['secret']?.toString() ?? '', style: const TextStyle(fontFamily: 'monospace')),
+                  const SizedBox(height: 12),
+                  TextField(controller: code, keyboardType: TextInputType.number, decoration: InputDecoration(labelText: dialogContext.t('admin.code6'))),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(onPressed: () => Navigator.pop(dialogContext, false), child: Text(dialogContext.t('common.cancel'))),
+              FilledButton(onPressed: () => Navigator.pop(dialogContext, true), child: Text(dialogContext.t('common.confirm'))),
+            ],
+          ),
+        );
+        if (confirmed != true || !mounted) return;
+        result = Map<String, dynamic>.from(await context.read<AppState>().api!.post('auth/totp/enable', data: {'code': code.text.trim()}) as Map);
+      } finally {
+        code.dispose();
+      }
+      if (!mounted) return;
+      await showDialog<void>(
+        context: context,
+        builder: (resultContext) => AlertDialog(
+          title: Text(resultContext.t('admin.recoveryCodes')),
+          content: SelectableText((result['recoveryCodes'] as List? ?? const []).join('\n'), style: const TextStyle(fontFamily: 'monospace')),
+          actions: [FilledButton(onPressed: () => Navigator.pop(resultContext), child: Text(resultContext.t('admin.saved')))],
+        ),
+      );
+      await load();
+    } catch (exception) {
+      if (mounted) showMessage(context, exception.toString(), error: true);
+    }
   }
 
   Future<void> disableTotp() async {
-	final password = TextEditingController();
-	final code = TextEditingController();
-	final confirmed = await showDialog<bool>(context: context, builder: (dialogContext) => AlertDialog(
-	  title: Text(context.t('admin.disableTotp')),
-	  content: SizedBox(width: 440, child: Column(mainAxisSize: MainAxisSize.min, children: [
-		TextField(controller: password, obscureText: true, decoration: InputDecoration(labelText: context.t('admin.currentPassword'))),
-		const SizedBox(height: 10),
-		TextField(controller: code, decoration: InputDecoration(labelText: context.t('admin.codeOrRecovery'))),
-	  ])),
-	  actions: [TextButton(onPressed: () => Navigator.pop(dialogContext, false), child: Text(context.t('common.cancel'))), FilledButton(onPressed: () => Navigator.pop(dialogContext, true), child: Text(context.t('common.close')))],
-	));
-	if (confirmed == true && mounted) {
-	  try {
-		await context.read<AppState>().api!.post('auth/totp/disable', data: {'password': password.text, 'code': code.text.trim()});
-		await load();
-	  } catch (exception) {
-		if (mounted) showMessage(context, exception.toString(), error: true);
-	  }
-	}
-	password.dispose();
-	code.dispose();
+    final password = TextEditingController();
+    final code = TextEditingController();
+    try {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          title: Text(dialogContext.t('admin.disableTotp')),
+          content: SizedBox(
+            width: 440,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                TextField(controller: password, obscureText: true, decoration: InputDecoration(labelText: dialogContext.t('admin.currentPassword'))),
+                const SizedBox(height: 10),
+                TextField(controller: code, decoration: InputDecoration(labelText: dialogContext.t('admin.codeOrRecovery'))),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(dialogContext, false), child: Text(dialogContext.t('common.cancel'))),
+            FilledButton(onPressed: () => Navigator.pop(dialogContext, true), child: Text(dialogContext.t('common.confirm'))),
+          ],
+        ),
+      );
+      if (confirmed == true && mounted) {
+        try {
+          await context.read<AppState>().api!.post('auth/totp/disable', data: {'password': password.text, 'code': code.text.trim()});
+          await load();
+        } catch (exception) {
+          if (mounted) showMessage(context, exception.toString(), error: true);
+        }
+      }
+    } finally {
+      password.dispose();
+      code.dispose();
+    }
   }
 
   Future<void> deletePasskey(Map<String, dynamic> passkey) async {
-	if (!await confirm(context, title: context.tr('admin.deletePasskey'), message: context.tr('admin.deletePasskeyMsg'), action: context.tr('common.delete'))) return;
-	if (!mounted) return;
-	try {
-	  await context.read<AppState>().api!.delete('auth/passkeys/${passkey['id']}');
-	  await load();
-	} catch (exception) {
-	  if (mounted) showMessage(context, exception.toString(), error: true);
-	}
+    if (!await confirm(context, title: context.tr('admin.deletePasskey'), message: context.tr('admin.deletePasskeyMsg'), action: context.tr('common.delete'))) return;
+    if (!mounted) return;
+    try {
+      await context.read<AppState>().api!.delete('auth/passkeys/${passkey['id']}');
+      await load();
+    } catch (exception) {
+      if (mounted) showMessage(context, exception.toString(), error: true);
+    }
   }
 
   @override
@@ -320,36 +343,42 @@ class _AdminPageState extends State<AdminPage> with SingleTickerProviderStateMix
       );
 
   Widget _security() {
-	final methods = Map<String, dynamic>.from(security['methods'] as Map? ?? const {});
-	final passkeys = List<dynamic>.from(security['passkeys'] as List? ?? const []);
-	final totpEnabled = security['totpEnabled'] == true;
-	return RefreshIndicator(
-	  onRefresh: load,
-	  child: ListView(
-		physics: const AlwaysScrollableScrollPhysics(),
-		padding: const EdgeInsets.all(12),
-		children: [
-		  Card(child: SwitchListTile(
-			secondary: const Icon(Icons.phonelink_lock_outlined),
-			title: Text(context.t('admin.totp')),
-			subtitle: Text(totpEnabled ? context.t('admin.totpEnabled') : context.t('admin.totpDisabled')),
-			value: totpEnabled,
-			onChanged: (_) => totpEnabled ? disableTotp() : enableTotp(),
-		  )),
-		  Card(child: Column(children: [
-			ListTile(leading: const Icon(Icons.key_outlined), title: Text(context.t('admin.passkeys')), subtitle: Text(methods['passkey'] == true ? context.t('admin.passkeysWebOnly') : context.t('admin.passkeysDisabled'))),
-			for (final raw in passkeys)
-			  ListTile(
-				leading: const Icon(Icons.key_outlined),
-				title: Text((raw as Map)['name']?.toString() ?? context.t('auth.passkey')),
-				subtitle: Text(formatTimestamp(raw['createdAt'])),
-				trailing: IconButton(onPressed: () => deletePasskey(Map<String, dynamic>.from(raw)), icon: const Icon(Icons.delete_outline)),
-			  ),
-		  ])),
-		  Card(child: ListTile(leading: const Icon(Icons.badge_outlined), title: Text(context.t('admin.oidc')), subtitle: Text(methods['oidc'] == true ? context.t('admin.oidcEnabled') : context.t('admin.oidcDisabled')))),
-		],
-	  ),
-	);
+    final methods = Map<String, dynamic>.from(security['methods'] as Map? ?? const {});
+    final passkeys = List<dynamic>.from(security['passkeys'] as List? ?? const []);
+    final totpEnabled = security['totpEnabled'] == true;
+    return RefreshIndicator(
+      onRefresh: load,
+      child: ListView(
+        physics: const AlwaysScrollableScrollPhysics(),
+        padding: const EdgeInsets.all(12),
+        children: [
+          Card(
+            child: SwitchListTile(
+              secondary: const Icon(Icons.phonelink_lock_outlined),
+              title: Text(context.t('admin.totp')),
+              subtitle: Text(totpEnabled ? context.t('admin.totpEnabled') : context.t('admin.totpDisabled')),
+              value: totpEnabled,
+              onChanged: (_) => totpEnabled ? disableTotp() : enableTotp(),
+            ),
+          ),
+          Card(
+            child: Column(
+              children: [
+                ListTile(leading: const Icon(Icons.key_outlined), title: Text(context.t('admin.passkeys')), subtitle: Text(methods['passkey'] == true ? context.t('admin.passkeysWebOnly') : context.t('admin.passkeysDisabled'))),
+                for (final raw in passkeys)
+                  ListTile(
+                    leading: const Icon(Icons.key_outlined),
+                    title: Text((raw as Map)['name']?.toString() ?? context.t('auth.passkey')),
+                    subtitle: Text(formatTimestamp(raw['createdAt'])),
+                    trailing: IconButton(onPressed: () => deletePasskey(Map<String, dynamic>.from(raw)), icon: const Icon(Icons.delete_outline)),
+                  ),
+              ],
+            ),
+          ),
+          Card(child: ListTile(leading: const Icon(Icons.badge_outlined), title: Text(context.t('admin.oidc')), subtitle: Text(methods['oidc'] == true ? context.t('admin.oidcEnabled') : context.t('admin.oidcDisabled')))),
+        ],
+      ),
+    );
   }
 
   String _expiry(dynamic value) {

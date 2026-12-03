@@ -13,8 +13,10 @@ import (
 	"github.com/felixbennettio/s-ui-next/database/model"
 	"github.com/felixbennettio/s-ui-next/logger"
 	"github.com/felixbennettio/s-ui-next/util/common"
+	"github.com/pquerna/otp"
 	"github.com/pquerna/otp/totp"
 	"golang.org/x/crypto/bcrypt"
+	"gorm.io/gorm"
 )
 
 type UserService struct{}
@@ -22,6 +24,7 @@ type UserService struct{}
 const (
 	MaxTokenExpiryDays       int64 = 3650
 	MaxTokenDescriptionRunes       = 128
+	hashedTokenPrefix              = "sha256:"
 )
 
 type pendingTOTPEntry struct {
@@ -32,6 +35,8 @@ type pendingTOTPEntry struct {
 var (
 	pendingTOTP       sync.Map
 	recoveryCodeMu    sync.Mutex
+	totpReplayMu      sync.Mutex
+	lastUsedTOTPStep  = map[uint]int64{}
 	dummyPasswordHash = func() string {
 		value, err := bcrypt.GenerateFromPassword([]byte("s-ui-next-invalid-password"), bcrypt.DefaultCost)
 		if err != nil {
@@ -40,6 +45,25 @@ var (
 		return string(value)
 	}()
 )
+
+func HashAPIToken(raw string) string {
+	sum := sha256.Sum256([]byte(raw))
+	return hashedTokenPrefix + hex.EncodeToString(sum[:])
+}
+
+func VerifyAPIToken(stored, candidate string) bool {
+	if stored == "" || candidate == "" {
+		return false
+	}
+	if strings.HasPrefix(stored, hashedTokenPrefix) {
+		wanted := HashAPIToken(candidate)
+		return len(stored) == len(wanted) && subtle.ConstantTimeCompare([]byte(stored), []byte(wanted)) == 1
+	}
+	// Backward compatibility for legacy plaintext rows using constant-time digest comparison.
+	storedSum := sha256.Sum256([]byte(stored))
+	candSum := sha256.Sum256([]byte(candidate))
+	return subtle.ConstantTimeCompare(storedSum[:], candSum[:]) == 1
+}
 
 func hashPassword(password string) (string, error) {
 	value, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
@@ -105,7 +129,31 @@ func (s *UserService) UpdateFirstUser(username string, password string) error {
 		}
 		user.Password = hashed
 	}
-	return db.Save(user).Error
+	return db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Save(user).Error; err != nil {
+			return err
+		}
+		// Revoke existing API tokens whenever admin credentials are updated.
+		return tx.Where("user_id = ?", user.Id).Delete(&model.Tokens{}).Error
+	})
+}
+
+func (s *UserService) ResetFirstUserMFA() error {
+	db := database.GetDB()
+	user := &model.User{}
+	if err := db.Model(model.User{}).First(user).Error; err != nil {
+		return err
+	}
+	return db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Model(&model.User{}).Where("id = ?", user.Id).Updates(map[string]interface{}{
+			"totp_secret":    "",
+			"totp_enabled":   false,
+			"recovery_codes": json.RawMessage("[]"),
+		}).Error; err != nil {
+			return err
+		}
+		return tx.Where("user_id = ?", user.Id).Delete(&model.PasskeyCredential{}).Error
+	})
 }
 
 func (s *UserService) Login(username string, password string, remoteIP string) (string, error) {
@@ -132,13 +180,15 @@ func (s *UserService) CheckPassword(username string, password string, remoteIP s
 		Error
 	if database.IsNotFound(err) {
 		_ = verifyPassword(dummyPasswordHash, password)
-		return nil, common.NewErrorf("wrong user or password (IP: %s)", remoteIP)
+		logger.Warning("failed login attempt for unknown user from IP: ", remoteIP)
+		return nil, common.NewError("wrong user or password")
 	} else if err != nil {
 		logger.Warning("check user err:", err, " IP: ", remoteIP)
 		return nil, err
 	}
 	if !verifyPassword(user.Password, password) {
-		return nil, common.NewErrorf("wrong user or password (IP: %s)", remoteIP)
+		logger.Warning("failed login attempt for user ", username, " from IP: ", remoteIP)
+		return nil, common.NewError("wrong user or password")
 	}
 	if !strings.HasPrefix(user.Password, "$2") {
 		if hashed, hashErr := hashPassword(password); hashErr == nil {
@@ -171,6 +221,10 @@ func (s *UserService) GetUsers() (*[]model.User, error) {
 }
 
 func (s *UserService) ChangePass(id string, oldPass string, newUser string, newPass string) error {
+	newUser = strings.TrimSpace(newUser)
+	if newUser == "" || newPass == "" {
+		return common.NewError("new username and password are required")
+	}
 	db := database.GetDB()
 	user := &model.User{}
 	err := db.Model(model.User{}).Where("id = ?", id).First(user).Error
@@ -186,7 +240,13 @@ func (s *UserService) ChangePass(id string, oldPass string, newUser string, newP
 	}
 	user.Username = newUser
 	user.Password = hashed
-	return db.Save(user).Error
+	return db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Save(user).Error; err != nil {
+			return err
+		}
+		// Revoke existing API tokens when credentials rotate.
+		return tx.Where("user_id = ?", user.Id).Delete(&model.Tokens{}).Error
+	})
 }
 
 func (s *UserService) BeginTOTP(username, issuer string) (map[string]string, error) {
@@ -231,12 +291,40 @@ func (s *UserService) EnableTOTP(username, code string) ([]string, error) {
 	return codes, err
 }
 
+func validateTOTPWithReplayProtection(userID uint, code, secret string) bool {
+	now := time.Now().UTC()
+	baseStep := now.Unix() / 30
+	opts := totp.ValidateOpts{
+		Period:    30,
+		Skew:      0,
+		Digits:    otp.DigitsSix,
+		Algorithm: otp.AlgorithmSHA1,
+	}
+	for _, offset := range []int64{-1, 0, 1} {
+		step := baseStep + offset
+		t := time.Unix(step*30, 0).UTC()
+		ok, err := totp.ValidateCustom(code, secret, t, opts)
+		if err == nil && ok {
+			totpReplayMu.Lock()
+			lastStep, seen := lastUsedTOTPStep[userID]
+			if seen && step <= lastStep {
+				totpReplayMu.Unlock()
+				return false
+			}
+			lastUsedTOTPStep[userID] = step
+			totpReplayMu.Unlock()
+			return true
+		}
+	}
+	return false
+}
+
 func (s *UserService) VerifySecondFactor(user *model.User, code string) bool {
 	code = strings.TrimSpace(code)
 	if !user.TOTPEnabled {
 		return true
 	}
-	if totp.Validate(code, user.TOTPSecret) {
+	if validateTOTPWithReplayProtection(user.Id, code, user.TOTPSecret) {
 		return true
 	}
 	recoveryCodeMu.Lock()
@@ -250,9 +338,12 @@ func (s *UserService) VerifySecondFactor(user *model.User, code string) bool {
 	}
 	wanted := recoveryHash(code)
 	for index, hash := range hashes {
-		if hash == wanted {
+		if len(hash) == len(wanted) && subtle.ConstantTimeCompare([]byte(hash), []byte(wanted)) == 1 {
 			hashes = append(hashes[:index], hashes[index+1:]...)
-			encoded, _ := json.Marshal(hashes)
+			encoded, err := json.Marshal(hashes)
+			if err != nil {
+				return false
+			}
 			return database.GetDB().Model(&model.User{}).Where("id = ?", user.Id).Update("recovery_codes", encoded).Error == nil
 		}
 	}
@@ -275,19 +366,25 @@ func (s *UserService) DisableTOTP(username, password, code, remoteIP string) err
 func (s *UserService) LoadTokens() ([]byte, error) {
 	db := database.GetDB()
 	var tokens []model.Tokens
-	err := db.Model(model.Tokens{}).Preload("User").Where("expiry == 0 or expiry > ?", time.Now().Unix()).Find(&tokens).Error
+	err := db.Model(model.Tokens{}).Preload("User").Where("expiry = 0 or expiry > ?", time.Now().Unix()).Find(&tokens).Error
 	if err != nil {
 		return nil, err
 	}
 	var result []map[string]interface{}
 	for _, t := range tokens {
+		if t.User == nil {
+			continue
+		}
 		result = append(result, map[string]interface{}{
 			"token":    t.Token,
 			"expiry":   t.Expiry,
 			"username": t.User.Username,
 		})
 	}
-	jsonResult, _ := json.MarshalIndent(result, "", "  ")
+	jsonResult, err := json.MarshalIndent(result, "", "  ")
+	if err != nil {
+		return nil, err
+	}
 	return jsonResult, nil
 }
 
@@ -296,7 +393,7 @@ func (s *UserService) GetUserTokens(username string) (*[]model.Tokens, error) {
 	var token []model.Tokens
 	err := db.Model(model.Tokens{}).Select("id,desc,'****' as token,expiry,user_id").Where("user_id = (select id from users where username = ?)", username).Find(&token).Error
 	if err != nil && !database.IsNotFound(err) {
-		println(err.Error())
+		logger.Warning("load user tokens failed: ", err)
 		return nil, err
 	}
 	return &token, nil
@@ -319,8 +416,9 @@ func (s *UserService) AddToken(username string, expiry int64, desc string) (stri
 	if expiry > 0 {
 		expiry = expiry*86400 + time.Now().Unix()
 	}
+	rawToken := common.Random(32)
 	token := &model.Tokens{
-		Token:  common.Random(32),
+		Token:  HashAPIToken(rawToken),
 		Desc:   desc,
 		Expiry: expiry,
 		UserId: user.Id,
@@ -329,7 +427,7 @@ func (s *UserService) AddToken(username string, expiry int64, desc string) (stri
 	if err != nil {
 		return "", err
 	}
-	return token.Token, nil
+	return rawToken, nil
 }
 
 func ValidateTokenOptions(expiryDays int64, description string) error {
@@ -359,6 +457,6 @@ func (s *UserService) DeleteUserToken(username string, id string) error {
 func (s *UserService) DeleteTokenValue(username string, token string) error {
 	db := database.GetDB()
 	return db.Model(model.Tokens{}).
-		Where("token = ? AND user_id = (SELECT id FROM users WHERE username = ?)", token, username).
+		Where("(token = ? OR token = ?) AND user_id = (SELECT id FROM users WHERE username = ?)", token, HashAPIToken(token), username).
 		Delete(&model.Tokens{}).Error
 }

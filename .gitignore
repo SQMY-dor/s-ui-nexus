@@ -14,11 +14,15 @@ tmp
 frontend/
 
 # local env files
+.env
+.env.*
+!.env.example
 .env.local
 .env.*.local
 
 # Log files
 *.log*
+docker-build-test.log
 .cache
 __pycache__/
 

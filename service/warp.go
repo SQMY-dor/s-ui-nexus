@@ -257,11 +257,11 @@ func (s *WarpService) SetWarpLicense(oldLicense string, endpoint *model.Endpoint
 	if deviceID == "" || accessToken == "" {
 		return common.NewError("WARP device credentials are missing")
 	}
-	if license == "" {
-		return common.NewError("WARP license key must not be empty")
-	}
 	if license == oldLicense {
 		return nil
+	}
+	if license == "" {
+		return common.NewError("WARP license key must not be empty")
 	}
 
 	body, err := json.Marshal(map[string]string{"license": license})
@@ -315,9 +315,11 @@ func mergeWarpSecrets(data json.RawMessage, oldEndpoint *model.Endpoint) (json.R
 	if key := stringValue(root["private_key"]); (key == "" || isRedactedSecret(key)) && stringValue(oldOptions["private_key"]) != "" {
 		root["private_key"] = stringValue(oldOptions["private_key"])
 	}
-	var oldExt map[string]interface{}
-	if err := json.Unmarshal(oldEndpoint.Ext, &oldExt); err != nil {
-		return nil, err
+	oldExt := map[string]interface{}{}
+	if trimmedExt := bytes.TrimSpace(oldEndpoint.Ext); len(trimmedExt) > 0 && !bytes.Equal(trimmedExt, []byte("null")) {
+		if err := json.Unmarshal(trimmedExt, &oldExt); err != nil {
+			return nil, err
+		}
 	}
 	ext := mapValue(root["ext"])
 	if ext == nil {

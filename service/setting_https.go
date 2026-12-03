@@ -5,6 +5,8 @@ package service
 import (
 	"strconv"
 	"strings"
+
+	"github.com/felixbennettio/s-ui-next/util/common"
 )
 
 // Settings used by the automatic HTTPS feature. Registered from here rather
@@ -83,8 +85,9 @@ func (s *SettingService) ProxyVhostSpecs() ([]ProxySide, error) {
 }
 
 func (s *SettingService) SetAcmeEmail(email string) error {
-	if !validEmail(strings.TrimSpace(email)) {
-		return nil
+	trimmed := strings.TrimSpace(email)
+	if !validEmail(trimmed) {
+		return common.NewErrorf("invalid ACME email: %q", email)
 	}
-	return s.setString("acmeEmail", strings.TrimSpace(email))
+	return s.setString("acmeEmail", trimmed)
 }

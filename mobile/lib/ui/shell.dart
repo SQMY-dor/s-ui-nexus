@@ -166,7 +166,20 @@ class _AppShellState extends State<AppShell> {
           title: Text(context.t('nav.logout')),
           onTap: () async {
             if (!persistent) Navigator.pop(context);
-            final revoke = await confirm(context, title: context.tr('nav.logoutTitle'), message: context.tr('nav.logoutMessage'), action: context.tr('nav.logoutRevoke'));
+            if (!mounted) return;
+            final revoke = await showDialog<bool>(
+              context: this.context,
+              builder: (dialogContext) => AlertDialog(
+                title: Text(dialogContext.t('nav.logoutTitle')),
+                content: Text(dialogContext.t('nav.logoutMessage')),
+                actions: [
+                  TextButton(onPressed: () => Navigator.pop(dialogContext, null), child: Text(dialogContext.t('common.cancel'))),
+                  OutlinedButton(onPressed: () => Navigator.pop(dialogContext, false), child: Text(dialogContext.t('nav.logout'))),
+                  FilledButton(onPressed: () => Navigator.pop(dialogContext, true), child: Text(dialogContext.t('nav.logoutRevoke'))),
+                ],
+              ),
+            );
+            if (revoke == null || !mounted) return;
             await state.disconnect(revoke: revoke);
           },
         ),
@@ -174,9 +187,9 @@ class _AppShellState extends State<AppShell> {
     );
   }
 
-  Future<void> _showPanelSwitcher(BuildContext context) {
+  Future<void> _showPanelSwitcher(BuildContext shellContext) {
     return showModalBottomSheet<void>(
-      context: context,
+      context: shellContext,
       showDragHandle: true,
       builder: (sheetContext) => Consumer<AppState>(
         builder: (context, state, _) {
@@ -202,9 +215,9 @@ class _AppShellState extends State<AppShell> {
                       Navigator.pop(sheetContext);
                       try {
                         await state.switchProfile(saved);
-                        if (context.mounted) showMessage(context, context.tr('panelSwitcher.connected', args: {'name': saved.name}));
+                        if (mounted) showMessage(this.context, this.context.tr('panelSwitcher.connected', args: {'name': saved.name}));
                       } catch (exception) {
-                        if (context.mounted) showMessage(context, exception.toString(), error: true);
+                        if (mounted) showMessage(this.context, exception.toString(), error: true);
                       }
                     },
                   ),

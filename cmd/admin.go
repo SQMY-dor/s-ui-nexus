@@ -8,7 +8,7 @@ import (
 	"github.com/felixbennettio/s-ui-next/service"
 )
 
-func resetAdmin() {
+func resetAdmin(clearMFA bool) {
 	err := database.InitDB(config.GetDBPath())
 	if err != nil {
 		fmt.Println(err)
@@ -19,8 +19,29 @@ func resetAdmin() {
 	err = userService.UpdateFirstUser("admin", "admin")
 	if err != nil {
 		fmt.Println("reset admin credentials failed:", err)
+		return
+	}
+	fmt.Println("reset admin credentials success")
+	if clearMFA {
+		if mfaErr := userService.ResetFirstUserMFA(); mfaErr != nil {
+			fmt.Println("reset admin MFA failed:", mfaErr)
+		} else {
+			fmt.Println("reset admin MFA success")
+		}
+	}
+}
+
+func resetAdminMFA() {
+	err := database.InitDB(config.GetDBPath())
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	userService := service.UserService{}
+	if err = userService.ResetFirstUserMFA(); err != nil {
+		fmt.Println("reset admin MFA failed:", err)
 	} else {
-		fmt.Println("reset admin credentials success")
+		fmt.Println("reset admin MFA success")
 	}
 }
 

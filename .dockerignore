@@ -1,19 +1,31 @@
 .DS_Store
+.git
+.github/
 dist/
 release/
 backup/
 bin/
 db/
+docs/
+e2e/
+mobile/
+windows/
 sui
+libcronet.so
 web/html
 main
 tmp
 .sync*
 *.tar.gz
+*.exe
+*.zip
 frontend/node_modules
 frontend/.vite
 
 # local env files
+.env
+.env.*
+!.env.example
 .env.local
 .env.*.local
 
