@@ -88,3 +88,45 @@ func TestClientSaveTreatsMissingLinksAsEmpty(t *testing.T) {
 		t.Fatalf("expected a config validation error, got %v", err)
 	}
 }
+
+func TestClientSaveRejectsDuplicateNames(t *testing.T) {
+	if err := database.InitDB(filepath.Join(t.TempDir(), "s-ui-next.db")); err != nil {
+		t.Fatal(err)
+	}
+	db := database.GetDB()
+	svc := ClientService{}
+
+	if _, err := svc.Save(db, "new", []byte(`{"name":"alice","enable":true,"desc":"orig","inbounds":[]}`), "example.com"); err != nil {
+		t.Fatalf("initial new failed: %v", err)
+	}
+	if _, err := svc.Save(db, "new", []byte(`{"name":"alice","enable":true,"desc":"dup","inbounds":[]}`), "example.com"); err == nil {
+		t.Fatal("duplicate client name on new should fail")
+	}
+	if _, err := svc.Save(db, "new", []byte(`{"name":"   ","enable":true,"inbounds":[]}`), "example.com"); err == nil {
+		t.Fatal("empty client name on new should fail")
+	}
+	if _, err := svc.Save(db, "new", []byte(`{"name":"bob","enable":true,"inbounds":[]}`), "example.com"); err != nil {
+		t.Fatalf("second distinct client failed: %v", err)
+	}
+	var bob model.Client
+	if err := db.Where("name = ?", "bob").First(&bob).Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Save(db, "edit", []byte(`{"id":`+strconv.Itoa(int(bob.Id))+`,"name":"alice","enable":true,"inbounds":[]}`), "example.com"); err == nil {
+		t.Fatal("renaming client to an existing name should fail")
+	}
+	if _, err := svc.Save(db, "addbulk", []byte(`[{"name":"carol","enable":true,"inbounds":[]},{"name":"carol","enable":true,"inbounds":[]}]`), "example.com"); err == nil {
+		t.Fatal("duplicate client name within addbulk should fail")
+	}
+	if _, err := svc.Save(db, "addbulk", []byte(`[{"name":"alice","enable":true,"inbounds":[]}]`), "example.com"); err == nil {
+		t.Fatal("duplicate client name against DB in addbulk should fail")
+	}
+	var alice model.Client
+	if err := db.Where("name = ?", "alice").First(&alice).Error; err != nil {
+		t.Fatal(err)
+	}
+	if alice.Desc != "orig" {
+		t.Fatalf("existing client record was modified: desc=%q", alice.Desc)
+	}
+}
+

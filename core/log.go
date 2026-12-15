@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"io"
 	"os"
 	"time"
@@ -150,7 +151,7 @@ func (f *defaultFactory) NewLogger(tag string) log.ContextLogger {
 
 func (f *defaultFactory) Subscribe() (subscription observable.Subscription[log.Entry], done <-chan struct{}, err error) {
 	if f.observer == nil {
-		return nil, nil, common.Error("log observer is not initialized")
+		return nil, nil, errors.New("log observer is not initialized")
 	}
 	return f.observer.Subscribe()
 }

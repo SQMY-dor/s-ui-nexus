@@ -947,11 +947,12 @@ def t1_e2e08_04(env: E2EEnv) -> None:
     api = env.api()
     inb_tag = "e2e-t1-qr-inb"
     cli_name = "e2e-t1-qr-cli"
+    free_port = allocate_distinct_free_ports(1)[0]
     try:
         inb_res = api.save(
             "inbounds",
             "new",
-            {"type": "vless", "tag": inb_tag, "enable": True, "listen": "127.0.0.1", "listen_port": 0},
+            {"type": "vless", "tag": inb_tag, "enable": True, "listen": "127.0.0.1", "listen_port": free_port},
         )
         inbounds = (inb_res.get("obj") or {}).get("inbounds") or []
         inb_id = next(int(x["id"]) for x in inbounds if x.get("tag") == inb_tag)

@@ -162,6 +162,28 @@ func (s *ClientService) GetEnabledBySubscriptionKey(db *gorm.DB, key string) (*m
 	return client, nil
 }
 
+func (s *ClientService) ensureClientNameAvailable(tx *gorm.DB, client *model.Client, excludeIds ...uint) error {
+	name := strings.TrimSpace(client.Name)
+	if name == "" {
+		return common.NewError("client name is required")
+	}
+	client.Name = name
+	var count int64
+	query := tx.Model(model.Client{}).Where("name = ?", name)
+	if len(excludeIds) > 0 {
+		query = query.Where("id NOT IN ?", excludeIds)
+	} else if client.Id > 0 {
+		query = query.Where("id <> ?", client.Id)
+	}
+	if err := query.Count(&count).Error; err != nil {
+		return err
+	}
+	if count > 0 {
+		return common.NewErrorf("client name %q is already in use", name)
+	}
+	return nil
+}
+
 func (s *ClientService) Save(tx *gorm.DB, act string, data json.RawMessage, hostname string) ([]uint, error) {
 	var err error
 	var inboundIds []uint
@@ -189,6 +211,10 @@ func (s *ClientService) Save(tx *gorm.DB, act string, data json.RawMessage, host
 				return nil, err
 			}
 			preserveOmittedClientFields(&client, &stored, rawFields)
+		}
+		err = s.ensureClientNameAvailable(tx, &client)
+		if err != nil {
+			return nil, err
 		}
 		err = normalizeClientPayload(&client)
 		if err != nil {
@@ -227,12 +253,21 @@ func (s *ClientService) Save(tx *gorm.DB, act string, data json.RawMessage, host
 		if len(clients) == 0 {
 			return nil, common.NewError("bulk client list is empty")
 		}
+		seenNames := make(map[string]bool, len(clients))
 		seenSubIds := make(map[string]bool, len(clients))
 		for _, client := range clients {
 			if client == nil {
 				return nil, common.NewError("validation: bulk client list contains null")
 			}
 			client.Id = 0
+			err = s.ensureClientNameAvailable(tx, client)
+			if err != nil {
+				return nil, err
+			}
+			if seenNames[client.Name] {
+				return nil, common.NewErrorf("client name %q is duplicated", client.Name)
+			}
+			seenNames[client.Name] = true
 			if trimmed := strings.TrimSpace(client.SubId); trimmed != "" && seenSubIds[trimmed] {
 				client.SubId = ""
 			}
@@ -276,14 +311,19 @@ func (s *ClientService) Save(tx *gorm.DB, act string, data json.RawMessage, host
 		}
 		var rawItems []map[string]json.RawMessage
 		_ = json.Unmarshal(data, &rawItems)
-		seenSubIds := make(map[string]uint, len(clients))
-		for index, client := range clients {
+		batchIds := make([]uint, 0, len(clients))
+		for _, client := range clients {
 			if client == nil {
 				return nil, common.NewError("validation: bulk client list contains null")
 			}
 			if client.Id == 0 {
 				return nil, common.NewError("client id is required")
 			}
+			batchIds = append(batchIds, client.Id)
+		}
+		seenNames := make(map[string]uint, len(clients))
+		seenSubIds := make(map[string]uint, len(clients))
+		for index, client := range clients {
 			var rawFields map[string]json.RawMessage
 			if index < len(rawItems) {
 				rawFields = rawItems[index]
@@ -293,6 +333,13 @@ func (s *ClientService) Save(tx *gorm.DB, act string, data json.RawMessage, host
 				return nil, err
 			}
 			preserveOmittedClientFields(client, &stored, rawFields)
+			if err = s.ensureClientNameAvailable(tx, client, batchIds...); err != nil {
+				return nil, err
+			}
+			if owner, exists := seenNames[client.Name]; exists && owner != client.Id {
+				return nil, common.NewErrorf("client name %q is duplicated", client.Name)
+			}
+			seenNames[client.Name] = client.Id
 			if err = normalizeClientPayload(client); err != nil {
 				return nil, err
 			}
@@ -385,6 +432,9 @@ func preserveOmittedClientFields(client *model.Client, stored *model.Client, raw
 	}
 	if raw == nil {
 		return
+	}
+	if _, ok := raw["name"]; !ok {
+		client.Name = stored.Name
 	}
 	if _, ok := raw["inbounds"]; !ok {
 		client.Inbounds = stored.Inbounds

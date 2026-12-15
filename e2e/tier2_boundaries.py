@@ -828,23 +828,35 @@ def t2_e2e08_05(env: E2EEnv) -> None:
 )
 def t2_e2e09_01(env: E2EEnv) -> None:
     api = env.api()
-    try:
-        tls_r = api.save(
-            "tls",
-            "new",
-            {"name": "e2e-t2-ref-tls", "server": {"enabled": True, "server_name": "ref.example.com"}, "client": {"enabled": True, "server_name": "ref.example.com"}},
-        )
-        tls_id = next(int(x["id"]) for x in (tls_r.get("obj") or {}).get("tls") or [] if x.get("name") == "e2e-t2-ref-tls")
-        api.save(
-            "inbounds",
-            "new",
-            {"type": "vless", "tag": "e2e-t2-ref-inb", "enable": True, "listen": "127.0.0.1", "listen_port": 0, "tls_id": tls_id},
-        )
-        del_r = api.save("tls", "del", tls_id, check_success=False)
-        assert del_r.get("success") is False, f"Deleting referenced TLS should be refused: {del_r}"
-        assert "use" in str(del_r.get("msg", "")).lower() or "inb" in str(del_r.get("msg", "")).lower()
-    finally:
-        env.cleanup_entities(prefix="e2e-t2-ref-")
+    free_port = allocate_distinct_free_ports(1)[0]
+    with tempfile.TemporaryDirectory(prefix="sui-e2e-t2-tls-") as td:
+        cert_file, key_file = create_temp_self_signed_cert("ref.example.com", Path(td))
+        try:
+            tls_r = api.save(
+                "tls",
+                "new",
+                {
+                    "name": "e2e-t2-ref-tls",
+                    "server": {
+                        "enabled": True,
+                        "server_name": "ref.example.com",
+                        "certificate_path": str(cert_file),
+                        "key_path": str(key_file),
+                    },
+                    "client": {"enabled": True, "server_name": "ref.example.com"},
+                },
+            )
+            tls_id = next(int(x["id"]) for x in (tls_r.get("obj") or {}).get("tls") or [] if x.get("name") == "e2e-t2-ref-tls")
+            api.save(
+                "inbounds",
+                "new",
+                {"type": "vless", "tag": "e2e-t2-ref-inb", "enable": True, "listen": "127.0.0.1", "listen_port": free_port, "tls_id": tls_id},
+            )
+            del_r = api.save("tls", "del", tls_id, check_success=False)
+            assert del_r.get("success") is False, f"Deleting referenced TLS should be refused: {del_r}"
+            assert "use" in str(del_r.get("msg", "")).lower() or "inb" in str(del_r.get("msg", "")).lower()
+        finally:
+            env.cleanup_entities(prefix="e2e-t2-ref-")
 
 
 @register_test(
@@ -1050,9 +1062,14 @@ def t2_e2e11_01(env: E2EEnv) -> None:
         },
         check_success=False,
     )
-    # Either success=false with error message OR status.online==false — never a 500 crash
+    # Either success=false with error message OR NodeStatus state=='offline' — never a 500 crash
     obj = res.get("obj") or {}
-    assert res.get("success") is False or obj.get("online") is False or obj.get("reachable") is False, (
+    assert (
+        res.get("success") is False
+        or obj.get("state") == "offline"
+        or obj.get("online") is False
+        or obj.get("reachable") is False
+    ), (
         f"Closed localhost port unexpectedly reported online: {res}"
     )
 
