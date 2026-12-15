@@ -15,6 +15,7 @@ import (
 	"github.com/felixbennettio/s-ui-next/database"
 	"github.com/felixbennettio/s-ui-next/database/model"
 	"github.com/felixbennettio/s-ui-next/logger"
+	"github.com/felixbennettio/s-ui-next/util/common"
 
 	"github.com/sagernet/sing-box/common/tls"
 	"github.com/shirou/gopsutil/v4/cpu"
@@ -238,9 +239,9 @@ func (s *ServerService) GetLogs(count string, level string) []string {
 	return logger.GetLogs(c, level)
 }
 
-func (s *ServerService) GenKeypair(keyType string, options string) []string {
+func (s *ServerService) GenKeypair(keyType string, options string) ([]string, error) {
 	if len(keyType) == 0 {
-		return []string{"No keypair to generate"}
+		return nil, common.NewError("keypair type is required")
 	}
 
 	switch keyType {
@@ -255,52 +256,52 @@ func (s *ServerService) GenKeypair(keyType string, options string) []string {
 	case "wireguard-psk", "wireguard_psk", "wg-psk":
 		key, err := GenerateWireGuardPresharedKey()
 		if err != nil {
-			return []string{"Failed to generate wireguard pre-shared key: ", err.Error()}
+			return nil, common.NewErrorf("failed to generate wireguard pre-shared key: %v", err)
 		}
-		return []string{"PresharedKey: " + key}
+		return []string{"PresharedKey: " + key}, nil
 	}
 
-	return []string{"Failed to generate keypair"}
+	return nil, common.NewErrorf("unsupported keypair type: %s", keyType)
 }
 
-func (s *ServerService) generateECHKeyPair(serverName string) []string {
+func (s *ServerService) generateECHKeyPair(serverName string) ([]string, error) {
 	configPem, keyPem, err := tls.ECHKeygenDefault(serverName)
 	if err != nil {
-		return []string{"Failed to generate ECH keypair: ", err.Error()}
+		return nil, common.NewErrorf("failed to generate ECH keypair: %v", err)
 	}
-	return append(strings.Split(configPem, "\n"), strings.Split(keyPem, "\n")...)
+	return append(strings.Split(configPem, "\n"), strings.Split(keyPem, "\n")...), nil
 }
 
-func (s *ServerService) generateTLSKeyPair(serverName string) []string {
+func (s *ServerService) generateTLSKeyPair(serverName string) ([]string, error) {
 	privateKeyPem, publicKeyPem, err := tls.GenerateCertificate(nil, nil, time.Now, serverName, time.Now().AddDate(0, 12, 0))
 	if err != nil {
-		return []string{"Failed to generate TLS keypair: ", err.Error()}
+		return nil, common.NewErrorf("failed to generate TLS keypair: %v", err)
 	}
-	return append(strings.Split(string(privateKeyPem), "\n"), strings.Split(string(publicKeyPem), "\n")...)
+	return append(strings.Split(string(privateKeyPem), "\n"), strings.Split(string(publicKeyPem), "\n")...), nil
 }
 
-func (s *ServerService) generateRealityKeyPair() []string {
+func (s *ServerService) generateRealityKeyPair() ([]string, error) {
 	privateKey, err := wgtypes.GeneratePrivateKey()
 	if err != nil {
-		return []string{"Failed to generate Reality keypair: ", err.Error()}
+		return nil, common.NewErrorf("failed to generate Reality keypair: %v", err)
 	}
 	publicKey := privateKey.PublicKey()
-	return []string{"PrivateKey: " + base64.RawURLEncoding.EncodeToString(privateKey[:]), "PublicKey: " + base64.RawURLEncoding.EncodeToString(publicKey[:])}
+	return []string{"PrivateKey: " + base64.RawURLEncoding.EncodeToString(privateKey[:]), "PublicKey: " + base64.RawURLEncoding.EncodeToString(publicKey[:])}, nil
 }
 
-func (s *ServerService) generateWireGuardKey(pk string) []string {
+func (s *ServerService) generateWireGuardKey(pk string) ([]string, error) {
 	if len(pk) > 0 {
 		key, err := wgtypes.ParseKey(pk)
 		if err != nil {
-			return []string{"Invalid wireguard private key: " + err.Error()}
+			return nil, common.NewErrorf("invalid wireguard private key: %v", err)
 		}
-		return []string{key.PublicKey().String()}
+		return []string{key.PublicKey().String()}, nil
 	}
 	wgKeys, err := wgtypes.GeneratePrivateKey()
 	if err != nil {
-		return []string{"Failed to generate wireguard keypair: ", err.Error()}
+		return nil, common.NewErrorf("failed to generate wireguard keypair: %v", err)
 	}
-	return []string{"PrivateKey: " + wgKeys.String(), "PublicKey: " + wgKeys.PublicKey().String()}
+	return []string{"PrivateKey: " + wgKeys.String(), "PublicKey: " + wgKeys.PublicKey().String()}, nil
 }
 
 func GenerateWireGuardPresharedKey() (string, error) {

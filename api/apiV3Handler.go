@@ -829,7 +829,12 @@ func (a *APIv3Handler) keypair(c *gin.Context) {
 		v3Error(c, http.StatusBadRequest, err)
 		return
 	}
-	v3OK(c, a.ServerService.GenKeypair(body.Type, body.Options))
+	keypair, err := a.ServerService.GenKeypair(body.Type, body.Options)
+	if err != nil {
+		v3Error(c, http.StatusBadRequest, err)
+		return
+	}
+	v3OK(c, keypair)
 }
 
 func (a *APIv3Handler) checkOutbound(c *gin.Context) {

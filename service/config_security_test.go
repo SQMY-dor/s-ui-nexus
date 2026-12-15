@@ -101,3 +101,50 @@ func TestSaveConfigCreatesMissingSetting(t *testing.T) {
 		t.Fatalf("stored config = %q, want {}", setting.Value)
 	}
 }
+
+func TestSaveConfigRejectsNonexistentRouteOutbound(t *testing.T) {
+	if err := database.InitDB(filepath.Join(t.TempDir(), "s-ui-next.db")); err != nil {
+		t.Fatal(err)
+	}
+	db := database.GetDB()
+	if err := db.Create(&model.Setting{Key: "config", Value: defaultConfig}).Error; err != nil {
+		t.Fatal(err)
+	}
+	previousCore := corePtr
+	defer func() { corePtr = previousCore }()
+	projectLogger.InitLogger(logging.ERROR)
+	configService := NewConfigService(core.NewCore())
+
+	badRule := json.RawMessage(`{"route":{"rules":[{"action":"route","outbound":"nonexistent-outbound-999"}]}}`)
+	if _, err := configService.SaveWithApply("config", "set", badRule, "", "tester", "", false); err == nil {
+		t.Fatal("route rule referencing nonexistent outbound should be rejected")
+	}
+
+	badFinal := json.RawMessage(`{"route":{"final":"nonexistent-final-999","rules":[]}}`)
+	if _, err := configService.SaveWithApply("config", "set", badFinal, "", "tester", "", false); err == nil {
+		t.Fatal("route.final referencing nonexistent outbound should be rejected")
+	}
+
+	validDirect := json.RawMessage(`{"route":{"rules":[{"action":"route","outbound":"direct"}]}}`)
+	if _, err := configService.SaveWithApply("config", "set", validDirect, "", "tester", "", false); err != nil {
+		t.Fatalf("valid route rule targeting fallback direct outbound failed: %v", err)
+	}
+}
+
+func TestGenKeypairRejectsUnsupportedTypes(t *testing.T) {
+	svc := ServerService{}
+	if _, err := svc.GenKeypair("", ""); err == nil {
+		t.Fatal("empty keypair type should fail")
+	}
+	if _, err := svc.GenKeypair("nonexistent_algo_e2e", ""); err == nil {
+		t.Fatal("unsupported keypair type should fail")
+	}
+	if _, err := svc.GenKeypair("wireguard", "not-a-valid-key"); err == nil {
+		t.Fatal("invalid wireguard private key should fail")
+	}
+	kp, err := svc.GenKeypair("reality", "")
+	if err != nil || len(kp) < 2 {
+		t.Fatalf("reality keypair failed: kp=%v err=%v", kp, err)
+	}
+}
+

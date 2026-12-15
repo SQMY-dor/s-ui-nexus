@@ -295,8 +295,8 @@ func (a *ApiService) GetKeypairs(c *gin.Context) {
 			}
 		}
 	}
-	keypair := a.ServerService.GenKeypair(kType, options)
-	jsonObj(c, keypair, nil)
+	keypair, err := a.ServerService.GenKeypair(kType, options)
+	jsonObj(c, keypair, err)
 }
 
 func (a *ApiService) GetDb(c *gin.Context) {

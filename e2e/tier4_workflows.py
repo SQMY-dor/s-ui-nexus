@@ -180,73 +180,88 @@ def w4_02_tls_inbound_reference_guard(env: E2EEnv) -> None:
     api = env.api()
     tls_name = "e2e-wf2-tls"
     inb_tag = "e2e-wf2-inb"
-    try:
-        # Verify Reality keypair generator works cleanly
-        kp = api.get_json("keypairs", {"k": "reality"})
-        assert kp.get("success") is True and len(kp.get("obj") or []) >= 2
+    free_port = allocate_distinct_free_ports(1)[0]
+    with tempfile.TemporaryDirectory(prefix="sui-e2e-wf2-tls-") as td:
+        cert_file, key_file = create_temp_self_signed_cert("e2e-wf2.example.com", Path(td))
+        try:
+            # Verify Reality keypair generator works cleanly
+            kp = api.get_json("keypairs", {"k": "reality"})
+            assert kp.get("success") is True and len(kp.get("obj") or []) >= 2
 
-        tls_r = api.save(
-            "tls",
-            "new",
-            {
-                "name": tls_name,
-                "server": {"enabled": True, "server_name": "e2e-wf2.example.com"},
-                "client": {"enabled": True, "server_name": "e2e-wf2.example.com"},
-            },
-        )
-        tls_id = next(int(x["id"]) for x in (tls_r.get("obj") or {}).get("tls") or [] if x.get("name") == tls_name)
+            tls_r = api.save(
+                "tls",
+                "new",
+                {
+                    "name": tls_name,
+                    "server": {
+                        "enabled": True,
+                        "server_name": "e2e-wf2.example.com",
+                        "certificate_path": str(cert_file),
+                        "key_path": str(key_file),
+                    },
+                    "client": {"enabled": True, "server_name": "e2e-wf2.example.com"},
+                },
+            )
+            tls_id = next(int(x["id"]) for x in (tls_r.get("obj") or {}).get("tls") or [] if x.get("name") == tls_name)
 
-        api.save(
-            "inbounds",
-            "new",
-            {
-                "type": "vless",
-                "tag": inb_tag,
-                "enable": True,
-                "listen": "127.0.0.1",
-                "listen_port": 0,
-                "tls_id": tls_id,
-            },
-        )
-
-        with env.auth_page(test_id="W4_02") as (page, _g):
-            # Step 1: Attempt to delete referenced TLS profile via UI -> backend refuses and card stays!
-            navigate_spa(page, srv.base_url, "tls")
-            tls_card = page.locator("main .v-card").filter(has_text=tls_name).first
-            tls_card.wait_for(state="visible", timeout=6000)
-            tls_card.locator('button:has(.mdi-delete-outline), button:has(.mdi-delete)').first.click()
-            dlg = find_active_dialog(page)
-            with page.expect_response(lambda r: "/api/save" in r.url and r.status == 200, timeout=10000) as resp_info:
-                dlg.locator('button:has-text("Delete"), button:has-text("Confirm"), button:has-text("Yes"), button.bg-error').last.click()
-            payload = resp_info.value.json()
-            assert payload.get("success") is False, f"Expected refusal deleting referenced TLS: {payload}"
-            wait_for_rAF_settle(page, delay_ms=250)
-            assert page.locator("main .v-card").filter(has_text=tls_name).count() >= 1, (
-                "Referenced TLS card disappeared despite backend refusal"
+            api.save(
+                "inbounds",
+                "new",
+                {
+                    "type": "vless",
+                    "tag": inb_tag,
+                    "enable": True,
+                    "listen": "127.0.0.1",
+                    "listen_port": free_port,
+                    "tls_id": tls_id,
+                },
             )
 
-            # Step 2: Delete referencing inbound on /inbounds
-            navigate_spa(page, srv.base_url, "inbounds")
-            inb_card = page.locator("main .v-card").filter(has_text=inb_tag).first
-            inb_card.wait_for(state="visible", timeout=6000)
-            inb_card.locator('button:has(.mdi-delete-outline), button:has(.mdi-delete)').first.click()
-            dlg = find_active_dialog(page)
-            dlg.locator('button:has-text("Delete"), button:has-text("Confirm"), button:has-text("Yes"), button.bg-error').last.click()
-            page.wait_for_function("(t) => !document.body.innerText.includes(t)", arg=inb_tag, timeout=8000)
+            with env.auth_page(test_id="W4_02") as (page, _g):
+                # Step 1: Referenced TLS profile is protected by both UI guard (hidden/disabled Delete)
+                # and backend reference guard ('tls in use') — card must stay!
+                navigate_spa(page, srv.base_url, "tls")
+                tls_card = page.locator("main .v-card").filter(has_text=tls_name).first
+                tls_card.wait_for(state="visible", timeout=6000)
+                del_btn = tls_card.locator('button:has(.mdi-delete-outline), button:has(.mdi-delete)').first
+                if del_btn.count() == 0 or not del_btn.is_visible() or del_btn.is_disabled():
+                    del_r = api.save("tls", "del", tls_id, check_success=False)
+                    assert del_r.get("success") is False, f"Expected backend refusal deleting referenced TLS: {del_r}"
+                    assert "use" in str(del_r.get("msg", "")).lower() or "inb" in str(del_r.get("msg", "")).lower()
+                else:
+                    del_btn.click()
+                    dlg = find_active_dialog(page)
+                    with page.expect_response(lambda r: "/api/save" in r.url and r.status == 200, timeout=10000) as resp_info:
+                        dlg.locator('button:has-text("Delete"), button:has-text("Confirm"), button:has-text("Yes"), button.bg-error').last.click()
+                    payload = resp_info.value.json()
+                    assert payload.get("success") is False, f"Expected refusal deleting referenced TLS: {payload}"
+                    wait_for_rAF_settle(page, delay_ms=250)
+                assert page.locator("main .v-card").filter(has_text=tls_name).count() >= 1, (
+                    "Referenced TLS card disappeared despite reference guard"
+                )
 
-            # Step 3: Return to /tls and delete TLS profile cleanly + verify reload persistence
-            navigate_spa(page, srv.base_url, "tls")
-            tls_card = page.locator("main .v-card").filter(has_text=tls_name).first
-            tls_card.wait_for(state="visible", timeout=6000)
-            tls_card.locator('button:has(.mdi-delete-outline), button:has(.mdi-delete)').first.click()
-            dlg = find_active_dialog(page)
-            dlg.locator('button:has-text("Delete"), button:has-text("Confirm"), button:has-text("Yes"), button.bg-error').last.click()
-            page.wait_for_function("(t) => !document.body.innerText.includes(t)", arg=tls_name, timeout=8000)
-            page.reload(wait_until="domcontentloaded")
-            wait_for_spa_ready(page)
-            assert tls_name not in page.locator("main").inner_text()
-    finally:
-        env.cleanup_entities(prefix="e2e-wf2-")
+                # Step 2: Delete referencing inbound on /inbounds
+                navigate_spa(page, srv.base_url, "inbounds")
+                inb_card = page.locator("main .v-card").filter(has_text=inb_tag).first
+                inb_card.wait_for(state="visible", timeout=6000)
+                inb_card.locator('button:has(.mdi-delete-outline), button:has(.mdi-delete)').first.click()
+                dlg = find_active_dialog(page)
+                dlg.locator('button:has-text("Delete"), button:has-text("Confirm"), button:has-text("Yes"), button.bg-error').last.click()
+                page.wait_for_function("(t) => !document.body.innerText.includes(t)", arg=inb_tag, timeout=8000)
+
+                # Step 3: Return to /tls and delete TLS profile cleanly + verify reload persistence
+                navigate_spa(page, srv.base_url, "tls")
+                tls_card = page.locator("main .v-card").filter(has_text=tls_name).first
+                tls_card.wait_for(state="visible", timeout=6000)
+                tls_card.locator('button:has(.mdi-delete-outline), button:has(.mdi-delete)').first.click()
+                dlg = find_active_dialog(page)
+                dlg.locator('button:has-text("Delete"), button:has-text("Confirm"), button:has-text("Yes"), button.bg-error').last.click()
+                page.wait_for_function("(t) => !document.body.innerText.includes(t)", arg=tls_name, timeout=8000)
+                page.reload(wait_until="domcontentloaded")
+                wait_for_spa_ready(page)
+                assert tls_name not in page.locator("main").inner_text()
+        finally:
+            env.cleanup_entities(prefix="e2e-wf2-")
 
 
 @register_test(
@@ -428,18 +443,26 @@ def w4_05_admin_security_token_audit(env: E2EEnv) -> None:
             dlg.get_by_text(tok_desc).first.wait_for(state="visible", timeout=6000)
             assert raw_tok not in dlg.inner_text(), "Raw token should be masked on reopen"
             probe_wcag_contrast(page, scope_selector=".v-overlay--active .v-overlay__content")
-            # Delete token inside modal if delete icon present, else via API
+            # Delete token inside modal (Token.vue opens a v-menu confirmation with No/Yes)
             row = dlg.locator("tr, .v-list-item, .v-card").filter(has_text=tok_desc).first
             del_icon = row.locator('button:has(.mdi-delete-outline), button:has(.mdi-delete)').first
-            if del_icon.count() > 0 and del_icon.is_visible():
-                del_icon.click()
-                wait_for_rAF_settle(page, delay_ms=300)
+            del_icon.wait_for(state="visible", timeout=6000)
+            del_icon.click()
+            confirm_menu = page.locator(".v-overlay--active .v-overlay__content .v-card").last
+            confirm_btn = confirm_menu.locator(
+                'button:has-text("Yes"), button:has-text("Delete"), button:has-text("Confirm"), button.bg-error'
+            ).last
+            confirm_btn.wait_for(state="visible", timeout=6000)
+            with page.expect_response(lambda r: "/api/deleteToken" in r.url and r.status == 200, timeout=10000) as del_resp:
+                confirm_btn.click()
+            assert del_resp.value.json().get("success") is True, f"UI token delete failed: {del_resp.value.json()}"
+            row.wait_for(state="detached", timeout=6000)
+            wait_for_rAF_settle(page, delay_ms=200)
             close_active_dialog(page)
 
-            # Ensure token deleted and apiv2 now rejects with 401
+            # Ensure token was deleted and apiv2 now rejects with 401
             tokens_left = [t for t in (api.get_json("tokens").get("obj") or []) if t.get("desc") == tok_desc]
-            for t in tokens_left:
-                api.post_form("deleteToken", {"id": int(t["id"])})
+            assert not tokens_left, f"Token {tok_desc!r} remained after UI deletion: {tokens_left}"
             assert api.apiv2_get("status", token=raw_tok, params={"r": "sbd"}).status == 401
 
             # Open Audit Changes modal -> clean surface & WCAG contrast
@@ -625,7 +648,11 @@ def w4_08_nodes_and_domains_cert_workflow(env: E2EEnv) -> None:
                     check_success=False,
                 )
                 obj = probe_res.get("obj") or {}
-                assert probe_res.get("success") is False or obj.get("online") is False
+                assert (
+                    probe_res.get("success") is False
+                    or obj.get("state") == "offline"
+                    or obj.get("online") is False
+                ), f"Closed localhost port unexpectedly reported online: {probe_res}"
 
                 node_r = api.save(
                     "nodes",

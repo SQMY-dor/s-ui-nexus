@@ -104,26 +104,35 @@ func (s *Server) initRouter() (*gin.Engine, error) {
 	engine.Use(sessions.Sessions("s-ui-next", store))
 
 	engine.Use(func(c *gin.Context) {
-		path := c.Request.URL.Path
 		c.Header("X-Content-Type-Options", "nosniff")
 		c.Header("X-Frame-Options", "DENY")
 		c.Header("Referrer-Policy", "no-referrer")
 		c.Header("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
-		if strings.HasPrefix(path, assetsBasePath) {
-			c.Header("Cache-Control", "public, max-age=31536000, immutable")
-		} else {
-			c.Header("Cache-Control", "no-store")
-		}
+		c.Header("Cache-Control", "no-store")
 		c.Next()
 	})
 
-	// Serve the assets folder without directory listings.
+	// Serve the assets folder without directory listings or SPA NoRoute fallback.
 	assetsFS, err := fs.Sub(content, "html/assets")
 	if err != nil {
 		return nil, err
 	}
 
-	engine.StaticFS(assetsBasePath, noDirListingFS{http.FS(assetsFS)})
+	assetFS := noDirListingFS{http.FS(assetsFS)}
+	assetFileServer := http.StripPrefix(assetsBasePath, http.FileServer(assetFS))
+	assetHandler := func(c *gin.Context) {
+		f, openErr := assetFS.Open(c.Param("filepath"))
+		if openErr != nil {
+			c.Header("Cache-Control", "no-store")
+			c.String(http.StatusNotFound, "")
+			return
+		}
+		_ = f.Close()
+		c.Header("Cache-Control", "public, max-age=31536000, immutable")
+		assetFileServer.ServeHTTP(c.Writer, c.Request)
+	}
+	engine.GET(assetsBasePath+"*filepath", assetHandler)
+	engine.HEAD(assetsBasePath+"*filepath", assetHandler)
 
 	group_apiv2 := engine.Group(base_url + "apiv2")
 	apiv2 := api.NewAPIv2Handler(group_apiv2)
@@ -141,7 +150,12 @@ func (s *Server) initRouter() (*gin.Engine, error) {
 			return
 		}
 		if !strings.HasPrefix(c.Request.URL.Path, base_url) {
-			c.String(404, "")
+			c.String(http.StatusNotFound, "")
+			return
+		}
+		if strings.HasPrefix(c.Request.URL.Path, assetsBasePath) || c.Request.URL.Path == strings.TrimSuffix(assetsBasePath, "/") {
+			c.Header("Cache-Control", "no-store")
+			c.String(http.StatusNotFound, "")
 			return
 		}
 		if c.Request.URL.Path != base_url+"login" && !api.IsLogin(c) {
